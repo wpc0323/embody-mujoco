@@ -29,6 +29,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from utils.gridmap_2d import GridMap2D  # noqa: E402
+from utils.waypoint_tags import normalize_waypoints, waypoint_site_name  # noqa: E402
 
 TEMPLATE_PATH = ROOT / "env" / "assets" / "limo" / "scene_template.xml"
 MAP_PLACEHOLDER = "<!-- MAP_OBSTACLES -->"
@@ -172,11 +173,15 @@ def build_scene(
     boundary=True,
     max_geoms=DEFAULT_MAX_GEOMS,
     template_path=TEMPLATE_PATH,
+    waypoints=None,
 ):
     """Generate a self-contained MuJoCo scene with named ``ob_*`` boxes.
 
     The scene includes the LIMO robot, ground/light and all merged occupied
     cells.  Four boundary boxes (also named ``ob_*``) seal the map edges.
+    When ``waypoints`` is given, each labeled process point also becomes a
+    visual MuJoCo ``<site name="wp_W1__label">`` and its exact tag metadata is
+    written to a ``*.waypoint_tags.json`` sidecar next to the scene XML.
     """
     occ = np.asarray(occupancy)
     if occ.ndim != 2:
@@ -206,6 +211,8 @@ def build_scene(
             "Use a smaller/north-up SLAM map or raise max_geoms explicitly."
         )
 
+    obstacle_geom_count = geom_count
+    waypoint_rows = normalize_waypoints(waypoints) if waypoints is not None else []
     half_z = wall_height / 2.0
     min_x, min_y = float(origin[0]), float(origin[1])
     lines = []
@@ -242,6 +249,22 @@ def build_scene(
                 'friction="0.9 0.005 0.0001"/>'
             )
 
+    # Labeled waypoint marker sites are part of the generated MuJoCo model.
+    # They are visual-only (no collisions) and keep the point id plus the
+    # human label slug in the site name: wp_<name>__<label-slug>.
+    site_rows = []
+    for wp_idx, wp in enumerate(waypoint_rows):
+        site_name = waypoint_site_name(wp["name"], wp["label"])
+        lines.append(
+            f'    <site name="{site_name}" type="sphere" pos="{_fmt((wp["x"], wp["y"], 0.040))}" '
+            'size="0.032" rgba="0.12 0.90 0.32 0.55" group="1"/>'
+        )
+        site_rows.append({
+            "index": wp_idx, "name": wp["name"], "label": wp["label"],
+            "x": round(wp["x"], 6), "y": round(wp["y"], 6),
+            "site": site_name,
+        })
+
     template = Path(template_path).read_text(encoding="utf-8")
     if template.count(MAP_PLACEHOLDER) != 1:
         raise ValueError(f"[map_builder] template {template_path} must contain one {MAP_PLACEHOLDER}.")
@@ -249,17 +272,33 @@ def build_scene(
     out_path = Path(out_xml).expanduser().resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(scene_text, encoding="utf-8")
-    return {
+    tags_path = out_path.with_suffix(".waypoint_tags.json")
+    if site_rows:
+        tags_path.write_text(json.dumps({
+            "schema": "limo.waypoint_tags.v1", "scene": out_path.name,
+            "frame_id": "map", "waypoints": site_rows,
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+    else:
+        tags_path.unlink(missing_ok=True)
+    stats = {
         "scene": str(out_path),
         "rectangles": len(rectangles),
         "boundary_geoms": boundary_count,
-        "obstacle_geoms": len(lines),
+        "obstacle_geoms": obstacle_geom_count,
         "extent_m": [extent_x, extent_y],
         "wall_height": wall_height,
         "wall_thickness": wall_thickness,
         "origin": [float(v) for v in origin],
         "resolution": resolution,
     }
+    if waypoint_rows:
+        stats.update({
+            "waypoint_sites": len(site_rows),
+            "waypoint_tags_file": str(tags_path),
+            "waypoint_labels": {row["name"]: row["label"] for row in site_rows},
+            "waypoint_sites_detail": site_rows,
+        })
+    return stats
 
 
 def _save_grid(gridmap, grid_out):
@@ -285,6 +324,8 @@ def main(argv=None):
     parser.add_argument("--wall-height", type=float, default=DEFAULT_WALL_HEIGHT)
     parser.add_argument("--no-boundary-walls", action="store_true")
     parser.add_argument("--max-geoms", type=int, default=DEFAULT_MAX_GEOMS)
+    parser.add_argument("--waypoints", default=None,
+                        help="optional labeled waypoints YAML; adds tagged visual sites to the MuJoCo scene")
     args = parser.parse_args(argv)
 
     info = load_map_info(args.yaml)
@@ -293,11 +334,18 @@ def main(argv=None):
     generated = ROOT / "maps" / "generated"
     out_xml = args.out or str(generated / f"{stem}_scene.xml")
     grid_out = args.grid_out or str(generated / f"{stem}_grid.npz")
+    waypoints = None
+    if args.waypoints:
+        wp_raw = yaml.safe_load(Path(args.waypoints).expanduser().read_text(encoding="utf-8")) or {}
+        if str(wp_raw.get("frame_id", "map")) != "map":
+            raise ValueError("[map_builder] waypoints frame_id must be 'map'.")
+        waypoints = normalize_waypoints(wp_raw.get("waypoints") or [])
 
     scene = build_scene(
         occ, info["resolution"], info["origin"], out_xml,
         wall_height=args.wall_height, boundary=not args.no_boundary_walls,
         max_geoms=args.max_geoms,
+        waypoints=waypoints,
     )
     gridmap = to_gridmap(
         occ, info["resolution"], info["origin"],
