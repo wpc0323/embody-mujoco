@@ -68,6 +68,7 @@ class InteractiveControl:
         self.sim_time = 0.0
         self.last_result = None
         self.history = []
+        self.mission = None
         self.started_wall = time.time()
 
     def find_waypoint(self, query):
@@ -86,19 +87,43 @@ class InteractiveControl:
             raise ValueError(f"“{text}”同时匹配多个过程点，请先在标定页改为唯一标签")
         return dict(hits[0])
 
-    def submit_goto(self, query):
-        wp = self.find_waypoint(query)
+    def submit_mission(self, queries, loop=False):
+        """Queue one or more labels/names (duplicates allowed) as a sequential mission."""
+        if not isinstance(queries, (list, tuple)):
+            raise ValueError("targets 必须是标签/点名字符串列表")
+        if not 1 <= len(queries) <= 50:
+            raise ValueError("任务队列长度必须在 1–50 之间")
+        resolved = []
+        for query in queries:
+            wp = self.find_waypoint(query)
+            resolved.append({"name": wp["name"], "label": wp["label"], "query": str(query)})
         with self.changed:
             if self.closing:
                 raise RuntimeError("会话正在关闭，不再接收指令")
             self.revision += 1
-            self.request = {"action": "goto", "revision": self.revision,
-                            "name": wp["name"], "label": wp["label"],
-                            "query": str(query), "created_wall": time.time()}
+            mission_id = self.revision
+            loop = bool(loop)
+            self.mission = {
+                "id": mission_id, "targets": [
+                    {"index": i + 1, "name": t["name"], "label": t["label"]}
+                    for i, t in enumerate(resolved)
+                ],
+                "loop": loop, "state": "queued", "target_index": 0,
+                "completed_targets": 0, "completed_legs": 0, "cycles": 0,
+            }
+            self.request = {"action": "mission", "revision": mission_id,
+                            "mission_id": mission_id, "targets": resolved, "loop": loop,
+                            "created_wall": time.time()}
             self.status = "queued"
-            self.message = f"已接收：前往 {wp['name']}「{wp['label']}」"
+            route_text = " → ".join(f"{t['name']}「{t['label']}」" for t in resolved)
+            suffix = "（循环执行，直到点击立即停止）" if loop else "（执行一次）"
+            self.message = f"任务已接收{suffix}：{route_text}"
             self.changed.notify_all()
             return self.snapshot()
+
+    def submit_goto(self, query):
+        """Backward-compatible single-stop API."""
+        return self.submit_mission([query], loop=False)
 
     def submit_stop(self):
         with self.changed:
@@ -107,6 +132,8 @@ class InteractiveControl:
             self.revision += 1
             self.request = {"action": "stop", "revision": self.revision,
                             "created_wall": time.time()}
+            if self.mission is not None and self.mission.get("state") in ("queued", "running", "looping"):
+                self.mission["state"] = "stopped"
             self.status = "stopping"
             self.message = "收到停止指令：立即下发零速"
             self.changed.notify_all()
@@ -121,6 +148,8 @@ class InteractiveControl:
                                 "created_wall": time.time()}
                 self.status = "closing"
                 self.message = "正在关闭控制会话"
+                if self.mission is not None and self.mission.get("state") in ("queued", "running", "looping"):
+                    self.mission["state"] = "stopped"
                 self.changed.notify_all()
             return self.snapshot()
 
@@ -158,21 +187,22 @@ class InteractiveControl:
                 self.current_target = current_target
             self.changed.notify_all()
 
+    def update_mission(self, mission_id, **fields):
+        with self.changed:
+            if self.mission is not None and int(self.mission.get("id", -1)) == int(mission_id):
+                self.mission.update(fields)
+            self.changed.notify_all()
+
     def record_result(self, result):
         with self.changed:
             self.history.append(result)
+            if len(self.history) > 240:
+                self.history = self.history[-240:]
             self.last_result = result
             if result.get("superseded"):
-                # A newer request already set status/message. Keep it.
                 return
-            if result.get("success"):
-                self.status = "arrived"
-                self.message = (f"已到达 {result['target']}「{result['target_label']}」："
-                                f"位置误差 {result['arrival_distance_m']:.4f} m，"
-                                f"航向误差 {result['heading_error_deg']:+.2f}°")
-            else:
-                self.status = "failed"
-                self.message = f"未到达 {result['target']}「{result['target_label']}」：{result.get('failure_reason', 'unknown')}"
+            # Status/message for a successful leg are finalized by the mission
+            # loop after deciding whether another leg follows immediately.
             self.changed.notify_all()
 
     def snapshot(self):
@@ -187,6 +217,15 @@ class InteractiveControl:
                 "sim_time_s": self.sim_time,
                 "last_result": self.last_result,
                 "history": list(self.history[-20:]),
+                "mission": None if self.mission is None else {
+                    "id": self.mission["id"], "loop": self.mission["loop"],
+                    "state": self.mission["state"],
+                    "target_index": self.mission["target_index"],
+                    "completed_targets": self.mission["completed_targets"],
+                    "completed_legs": self.mission["completed_legs"],
+                    "cycles": self.mission["cycles"],
+                    "targets": [dict(t) for t in self.mission["targets"]],
+                },
                 "waypoints": [{
                     "name": w["name"], "label": w["label"], "x": w["x"], "y": w["y"],
                     **({"kind": w["kind"]} if w.get("kind") else {}),
@@ -206,6 +245,11 @@ def _run_to_waypoint(runner, env, state, viewer, goal_wp, request, control):
     def result(ok, **extra):
         base = {
             "command_id": active_rev, "requested_query": request.get("query"),
+            "mission_id": request.get("mission_id", active_rev),
+            "mission_target_index": request.get("mission_target_index"),
+            "mission_target_label": request.get("mission_target_label"),
+            "via": bool(request.get("via", False)),
+            "mission_leg": request.get("mission_leg"),
             "target": goal_name, "target_label": goal_label,
             "from": initial_pose,
             "final_state": [float(state[0]), float(state[1]), float(state[2])],
@@ -477,38 +521,49 @@ main{display:flex;gap:18px;padding:16px;flex-wrap:wrap;align-items:flex-start}.l
 .card{background:#17212d;border:1px solid #2b3d50;border-radius:10px;padding:12px 14px}
 h2{font-size:14px;margin:0 0 8px;color:#bcd0e4;letter-spacing:.02em}
 canvas{width:100%;height:auto;display:block;background:#1b2733;border:1px solid #304459;border-radius:8px}
-.bar{display:flex;gap:8px;margin:9px 0;align-items:center}.bar input{flex:1;background:#0b131c;border:1px solid #3e566e;color:#eef4fa;border-radius:7px;padding:10px 12px;font-size:14px}
-.bar input:focus{outline:2px solid #2d9cdb;border-color:#2d9cdb}
+.bar{display:flex;gap:8px;margin:9px 0;align-items:center}.bar input[type=text]{flex:1;background:#0b131c;border:1px solid #3e566e;color:#eef4fa;border-radius:7px;padding:10px 12px;font-size:14px}
+.bar input[type=text]:focus{outline:2px solid #2d9cdb;border-color:#2d9cdb}
 button{border:0;border-radius:7px;padding:9px 13px;font-weight:650;font-size:13px;cursor:pointer;color:#fff}
-button.primary{background:#1d8fcf}button.primary:hover{background:#2a9fe0}button.stop{background:#a63c3c}button.stop:hover{background:#c44b4b}
-button:disabled{opacity:.5;cursor:not-allowed}
-.ways{display:flex;flex-wrap:wrap;gap:8px}.way{background:#214c65;border:1px solid #32789d;text-align:left;padding:7px 10px;line-height:1.3}.way:hover{background:#2b6788}.way.active{background:#0e8c58;border-color:#37d693}.way small{display:block;color:#c6d9e8;font-weight:400;font-size:11px}
-.badge{display:inline-block;border-radius:999px;padding:2px 11px;font-weight:700;font-size:12px;background:#3c4e61}.badge.moving,.badge.queued{background:#a86612}.badge.arrived{background:#137b4e}.badge.failed{background:#923434}.badge.stopped,.badge.closed,.badge.ready,.badge.idle{background:#365a78}
+button.primary{background:#1d8fcf}button.primary:hover{background:#2a9fe0}button.stop{background:#a63c3c}button.stop:hover{background:#c44b4b}button.quiet{background:#42576d}button.quiet:hover{background:#526c86}
+button:disabled{opacity:.45;cursor:not-allowed}
+.ways{display:flex;flex-wrap:wrap;gap:8px}.way{background:#214c65;border:1px solid #32789d;text-align:left;padding:7px 10px;line-height:1.3}.way:hover{background:#2b6788}.way small{display:block;color:#c6d9e8;font-weight:400;font-size:11px}
+.queue{margin:6px 0 4px;padding-left:26px;min-height:34px}.queue li{margin:4px 0;padding:4px 6px;background:#101b27;border:1px solid #2c435a;border-radius:6px}
+.queue li span.idx{display:inline-block;min-width:26px;color:#8fb4d0;font-weight:700}.queue li b{color:#eef5fb}.queue li small{color:#93a9bd;margin-left:6px}.queue li button{padding:2px 8px;margin-left:8px;background:#62353c;font-size:12px}
+.queue-empty{color:#90a4b7;padding:7px 4px}
+.check{display:flex;align-items:center;gap:7px;margin:8px 2px;cursor:pointer;font-weight:600;color:#cfe0ef}.check input{width:17px;height:17px;accent-color:#1d8fcf}
+.badge{display:inline-block;border-radius:999px;padding:2px 11px;font-weight:700;font-size:12px;background:#3c4e61}.badge.moving,.badge.queued{background:#a86612}.badge.arrived{background:#137b4e}.badge.failed{background:#923434}.badge.looping{background:#693d9e}.badge.stopped,.badge.closed,.badge.ready,.badge.idle{background:#365a78}
 #statusLine{font-size:15px;font-weight:600;margin:6px 0}.muted{color:#95a8bb}.mono{font-family:ui-monospace,Consolas,monospace}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:6px 14px}.kv{display:flex;justify-content:space-between;border-bottom:1px dashed #2a3b4d;padding:3px 0}.kv span{color:#93a8bc}.kv b{font-weight:600}
 table{width:100%;border-collapse:collapse;font-size:12px}th,td{padding:4px 5px;border-bottom:1px solid #28394b;text-align:right}th:first-child,td:first-child,th:nth-child(2),td:nth-child(2){text-align:left}th{color:#94a9bd;font-weight:600}
 .legend{font-size:12px;color:#a4b6c7;margin-top:6px}.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin:0 4px 0 10px;vertical-align:-1px}
 #msg{min-height:20px;color:#ffd38a;margin:4px 0 0}
 </style></head><body>
-<header><h1>LIMO 标签导航控制台</h1><span class="sub">MuJoCo 实时仿真 · 点击或输入已标定标签，让小车从当前位置自动前往</span></header>
+<header><h1>LIMO 标签导航控制台</h1><span class="sub">MuJoCo 实时仿真 · 多选标签排队 / 可重复 / 可循环，按任务顺序自动巡检</span></header>
 <main>
  <div class="left">
   <div class="card"><h2>地图与实时位置</h2><canvas id="cv"></canvas>
    <div class="legend"><i class="dot" style="background:#18c980"></i>过程点 <i class="dot" style="background:#ffb020"></i>转弯点 <i class="dot" style="background:#2e9bff"></i>当前目标环 <i class="dot" style="background:#ff5a4f"></i>LIMO 位置/朝向</div>
   </div>
-  <div class="card"><h2>按标签派发</h2>
-   <div class="bar"><input id="query" list="labels" maxlength="64" placeholder="输入标签或点名，例如：起点 / W1" autocomplete="off"><datalist id="labels"></datalist><button class="primary" id="goBtn">前往</button><button class="stop" id="stopBtn">立即停止</button></div>
-   <div class="muted">也可直接点击下面任一标签按钮。到达后自动零速等待下一条指令；行驶中再点其他标签会从当前位姿重新规划。</div>
+  <div class="card"><h2>① 选择节点（按点击顺序加入，可重复）</h2>
+   <div class="bar"><input type="text" id="query" list="labels" maxlength="64" placeholder="输入标签或点名，例如：起点 / W1，然后加入队列" autocomplete="off"><datalist id="labels"></datalist><button class="primary" id="addBtn">加入队列</button></div>
+   <div class="muted">也可以直接点击下面任一标签按钮追加到队列；同一个点可多次加入。</div>
    <div id="ways" class="ways" style="margin-top:10px"></div>
    <div id="msg"></div>
+  </div>
+  <div class="card"><h2>② 任务队列 <span id="queueCount" class="muted"></span></h2>
+   <ol id="queueList" class="queue"></ol>
+   <div class="bar"><button class="primary" id="runBtn">开始任务</button><button class="quiet" id="clearBtn">清空队列</button><button class="stop" id="stopBtn">立即停止</button></div>
+   <label class="check"><input type="checkbox" id="loopChk"> 循环执行（到队列末尾后回到第一项继续，直到点击“立即停止”）</label>
+   <div class="muted">小车从当前位置自动沿已验收的相邻巡检路段前往所选目标；每到一个选定节点停稳并记录后继续下一项。未勾选循环则整队执行一次后停下。</div>
   </div>
  </div>
  <div class="right">
   <div class="card"><h2>会话状态</h2><span id="badge" class="badge">连接中</span><div id="statusLine">正在连接本地仿真服务…</div>
    <div class="grid"><div class="kv"><span>当前位置 x</span><b id="px">—</b></div><div class="kv"><span>当前位置 y</span><b id="py">—</b></div><div class="kv"><span>航向 yaw</span><b id="yaw">—</b></div><div class="kv"><span>仿真时间</span><b id="simt">—</b></div></div>
   </div>
-  <div class="card"><h2>最近一次导航结果</h2><div id="result" class="muted">尚未执行指令。</div></div>
-  <div class="card"><h2>历史记录</h2><div id="hist" class="muted">暂无。</div></div>
+  <div class="card"><h2>任务进度</h2><div id="missionInfo" class="muted">尚未提交任务。</div></div>
+  <div class="card"><h2>最近一段导航结果</h2><div id="result" class="muted">尚未执行任务。</div></div>
+  <div class="card"><h2>实际行驶段历史</h2><div id="hist" class="muted">暂无。</div></div>
   <div class="card"><h2>控制会话</h2><button class="stop" id="closeBtn">结束会话</button><div class="muted" style="margin-top:6px">结束会关闭 MuJoCo 仿真窗口和本网页服务；终端会保存本次会话记录。</div></div>
  </div>
 </main>
@@ -526,8 +581,10 @@ for(let i=0;i<W*H;i++){const v=raw[i];const rgb=v===1?[28,36,44]:v===0?[237,241,
 offctx.putImageData(img,0,0);
 const esc=v=>String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const toPx=(x,y)=>[PADL+(x-ox)/res*S,PADT+(oy+H*res-y)/res*S];
-const stateEls={badge:document.getElementById('badge'),line:document.getElementById('statusLine'),px:document.getElementById('px'),py:document.getElementById('py'),yaw:document.getElementById('yaw'),simt:document.getElementById('simt'),result:document.getElementById('result'),hist:document.getElementById('hist')};
-let state=null,busy=false;
+const stateEls={badge:document.getElementById('badge'),line:document.getElementById('statusLine'),px:document.getElementById('px'),py:document.getElementById('py'),yaw:document.getElementById('yaw'),simt:document.getElementById('simt'),result:document.getElementById('result'),hist:document.getElementById('hist'),mission:document.getElementById('missionInfo')};
+let state=null,busy=false,queue=[],queueInitialized=false;
+const wpByKey=new Map();for(const p of INIT.waypoints){wpByKey.set(p.name.toLowerCase(),p);wpByKey.set(p.label.toLowerCase(),p)}
+function isMissionBusy(){return !!(state&&state.mission&&['queued','moving','looping','stopping'].includes(state.status))}
 function drawMap(){
  ctx.clearRect(0,0,cv.width,cv.height);ctx.fillStyle='#13202c';ctx.fillRect(0,0,cv.width,cv.height);ctx.imageSmoothingEnabled=false;ctx.drawImage(off,PADL,PADT,W*S,H*S);
  ctx.font='10px sans-serif';ctx.fillStyle='#a7bacb';ctx.textAlign='center';ctx.textBaseline='top';
@@ -540,23 +597,34 @@ function drawMap(){
   ctx.font='bold 12px "Microsoft YaHei",sans-serif';ctx.textAlign='left';ctx.textBaseline='bottom';ctx.lineWidth=3;ctx.strokeStyle='rgba(7,16,21,.9)';ctx.fillStyle='#eaf6ff';const lab=p.name+' '+p.label;ctx.strokeText(lab,px+9,py-5);ctx.fillText(lab,px+9,py-5)}
  if(state&&state.pose){const [rx,ry,th]=state.pose;const [px,py]=toPx(rx,ry);ctx.save();ctx.translate(px,py);ctx.rotate(-th);ctx.beginPath();ctx.moveTo(16,0);ctx.lineTo(-10,9);ctx.lineTo(-6,0);ctx.lineTo(-10,-9);ctx.closePath();ctx.fillStyle='#ff5a4f';ctx.fill();ctx.lineWidth=2;ctx.strokeStyle='#fff';ctx.stroke();ctx.restore()}
 }
+function renderQueue(){
+ const ql=document.getElementById('queueList'),cnt=document.getElementById('queueCount');cnt.textContent=queue.length?`共 ${queue.length} 项（${queue.map(q=>q.label).join(' → ')}）`:'';
+ ql.innerHTML='';if(!queue.length){const d=document.createElement('div');d.className='queue-empty';d.textContent='队列为空。请先点击上方标签，或输入标签后点“加入队列”。';ql.appendChild(d)}
+ const dis=isMissionBusy();queue.forEach((q,i)=>{const li=document.createElement('li');const idx=document.createElement('span');idx.className='idx';idx.textContent=String(i+1)+'.';li.appendChild(idx);const b=document.createElement('b');b.textContent=q.label;li.appendChild(b);const sm=document.createElement('small');sm.textContent=`${q.name} · (${(+q.x).toFixed(2)}, ${(+q.y).toFixed(2)})`;li.appendChild(sm);const del=document.createElement('button');del.textContent='移除';del.disabled=dis;del.onclick=()=>{queue.splice(i,1);renderQueue();render()};li.appendChild(del);ql.appendChild(li)});
+ document.getElementById('clearBtn').disabled=dis||!queue.length;document.getElementById('runBtn').disabled=dis||!queue.length;document.getElementById('addBtn').disabled=dis;document.getElementById('query').disabled=dis;document.querySelectorAll('.way').forEach(b=>b.disabled=dis);
+ document.getElementById('loopChk').disabled=dis;
+}
 function render(){
  if(!state)return;drawMap();stateEls.badge.textContent=state.status;stateEls.badge.className='badge '+state.status;stateEls.line.textContent=state.message||'';
  const pose=state.pose||[NaN,NaN,NaN];stateEls.px.textContent=isFinite(pose[0])?pose[0].toFixed(3)+' m':'—';stateEls.py.textContent=isFinite(pose[1])?pose[1].toFixed(3)+' m':'—';stateEls.yaw.textContent=isFinite(pose[2])?(((pose[2]*180/Math.PI)%360+360)%360).toFixed(1)+'°':'—';stateEls.simt.textContent=(state.sim_time_s||0).toFixed(2)+' s';
- const r=state.last_result;if(!r){stateEls.result.innerHTML='<span class="muted">尚未执行指令。</span>'}else{const ok=r.success;let why=r.superseded?'已被新指令接管':(r.failure_reason||'');stateEls.result.innerHTML=`<div class="kv"><span>目标</span><b>${esc(r.target)}「${esc(r.target_label)}」</b></div><div class="kv"><span>结果</span><b style="color:${ok?'#68e3a5':'#ff9a8f'}">${ok?'到达':esc(why||'未成功')}</b></div><div class="kv"><span>终到位置误差</span><b>${r.arrival_distance_m==null?'—':(+r.arrival_distance_m).toFixed(4)+' m'}</b></div><div class="kv"><span>终到航向误差</span><b>${r.heading_error_deg==null?'—':(+r.heading_error_deg).toFixed(2)+'°'}</b></div><div class="kv"><span>本段仿真时间</span><b>${(+r.total_time_s||0).toFixed(2)} s</b></div><div class="kv"><span>碰撞步数 / 重规划</span><b>${r.collision_steps} / ${r.replans}</b></div>`}
- const hs=state.history||[];stateEls.hist.innerHTML=hs.length?`<table><tr><th>目标</th><th>结果</th><th>误差</th><th>用时</th></tr>`+hs.slice().reverse().map(h=>`<tr><td>${esc(h.target)}「${esc(h.target_label)}」</td><td>${h.success?'到达':(h.superseded?'被接管':'失败')}</td><td>${h.arrival_distance_m==null?'—':(+h.arrival_distance_m).toFixed(3)+' m'}</td><td>${(+h.total_time_s||0).toFixed(1)} s</td></tr>`).join('')+`</table>`:'<span class="muted">暂无。</span>';
- document.querySelectorAll('.way').forEach(b=>b.classList.toggle('active',state.current_target&&b.dataset.name===state.current_target.name));
- document.getElementById('goBtn').disabled=!!state.closing;document.getElementById('stopBtn').disabled=!!state.closing;document.getElementById('closeBtn').disabled=!!state.closing;document.getElementById('query').disabled=!!state.closing;
+ const m=state.mission;if(!m){stateEls.mission.innerHTML='<span class="muted">尚未提交任务。</span>'}else{const st={queued:'已接收，等待开始',running:'顺序执行中',looping:'循环执行中',completed:'已完成',failed:'失败停止',stopped:'已停止'}[m.state]||m.state;const cur=m.targets[m.target_index]||m.targets[0]||{};stateEls.mission.innerHTML=`<div class="kv"><span>类型</span><b>${m.loop?'循环任务':'顺序任务（执行一次）'}</b></div><div class="kv"><span>状态</span><b>${esc(st)}</b></div><div class="kv"><span>当前队列位置</span><b>${(m.target_index||0)+1} / ${m.targets.length} · ${esc(cur.label||'')}</b></div><div class="kv"><span>已到达选定目标</span><b>${m.completed_targets}</b></div><div class="kv"><span>已走相邻路段</span><b>${m.completed_legs}</b></div><div class="kv"><span>已完成整轮</span><b>${m.cycles}</b></div>`}
+ const r=state.last_result;if(!r){stateEls.result.innerHTML='<span class="muted">尚未执行任务。</span>'}else{const ok=r.success;let why=r.superseded?'已被新指令接管':(r.failure_reason||'');stateEls.result.innerHTML=`<div class="kv"><span>目标</span><b>${esc(r.target)}「${esc(r.target_label)}」${r.via?'（途经）':''}</b></div><div class="kv"><span>结果</span><b style="color:${ok?'#68e3a5':'#ff9a8f'}">${ok?'到达':esc(why||'未成功')}</b></div><div class="kv"><span>终到位置误差</span><b>${r.arrival_distance_m==null?'—':(+r.arrival_distance_m).toFixed(4)+' m'}</b></div><div class="kv"><span>终到航向误差</span><b>${r.heading_error_deg==null?'—':(+r.heading_error_deg).toFixed(2)+'°'}</b></div><div class="kv"><span>本段仿真时间</span><b>${(+r.total_time_s||0).toFixed(2)} s</b></div><div class="kv"><span>碰撞步数 / 重规划</span><b>${r.collision_steps} / ${r.replans}</b></div>`}
+ const hs=state.history||[];stateEls.hist.innerHTML=hs.length?`<table><tr><th>目标</th><th>结果</th><th>误差</th><th>用时</th></tr>`+hs.slice().reverse().map(h=>`<tr><td>${esc(h.target)}「${esc(h.target_label)}」${h.via?'<span class="muted">（途经）</span>':''}</td><td>${h.success?'到达':(h.superseded?'被接管':'失败')}</td><td>${h.arrival_distance_m==null?'—':(+h.arrival_distance_m).toFixed(3)+' m'}</td><td>${(+h.total_time_s||0).toFixed(1)} s</td></tr>`).join('')+`</table>`:'<span class="muted">暂无。</span>';
+ const dis=isMissionBusy();if(render._lastDis!==dis){render._lastDis=dis;renderQueue()}
+ document.getElementById('stopBtn').disabled=!!state.closing;document.getElementById('closeBtn').disabled=!!state.closing;
 }
-async function request(path,body){if(busy)return;busy=true;try{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});const j=await r.json();if(!r.ok){msg.textContent=j.message||('HTTP '+r.status);msg.style.color='#ff9a8f'}else{msg.textContent=j.message||'';msg.style.color='#ffd38a';state=j}render()}catch(e){msg.textContent='请求失败：'+e;msg.style.color='#ff9a8f'}finally{busy=false}}
-function submitQuery(q){q=String(q||'').trim();if(!q){msg.textContent='请先输入或点击一个标签';return}request('/api/goto',{query:q})}
-for(const p of INIT.waypoints){const b=document.createElement('button');b.className='way';b.dataset.name=p.name;b.innerHTML=`<b>${esc(p.label)}</b><small>${esc(p.name)} · (${(+p.x).toFixed(2)}, ${(+p.y).toFixed(2)})</small>`;b.onclick=()=>submitQuery(p.label);document.getElementById('ways').appendChild(b);const opt=document.createElement('option');opt.value=p.label;document.getElementById('labels').appendChild(opt)}
- document.getElementById('goBtn').onclick=()=>submitQuery(document.getElementById('query').value);
- document.getElementById('query').addEventListener('keydown',e=>{if(e.key==='Enter')submitQuery(e.target.value)});
- document.getElementById('stopBtn').onclick=()=>request('/api/stop');
- document.getElementById('closeBtn').onclick=()=>{if(confirm('结束本次 MuJoCo 控制会话？'))request('/api/shutdown')};
- async function poll(){try{const r=await fetch('/api/state',{cache:'no-store'});if(r.ok){state=await r.json();render()}}catch(e){stateEls.badge.textContent='已断开';stateEls.badge.className='badge failed';stateEls.line.textContent='无法连接本地控制服务（会话可能已结束）'}}
- drawMap();poll();setInterval(poll,300);
+async function request(path,body){if(busy)return;busy=true;try{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});const j=await r.json();if(!r.ok){msg.textContent=j.message||('HTTP '+r.status);msg.style.color='#ff9a8f'}else{msg.textContent=j.message||'';msg.style.color='#ffd38a';state=j;render()}}catch(e){msg.textContent='请求失败：'+e;msg.style.color='#ff9a8f'}finally{busy=false;if(state)render()}}
+function addQuery(q){if(isMissionBusy())return;q=String(q||'').trim();if(!q){msg.textContent='请先输入或点击一个标签';msg.style.color='#ff9a8f';return}const p=wpByKey.get(q.toLowerCase());if(!p){msg.textContent=`找不到标签或点名“${q}”`;msg.style.color='#ff9a8f';return}queue.push({name:p.name,label:p.label,x:p.x,y:p.y});msg.textContent=`已加入第 ${queue.length} 项：${p.name}「${p.label}」${queue.length>1?'（可重复选择同一节点）':''}`;msg.style.color='#ffd38a';renderQueue();render()}
+function runMission(){if(isMissionBusy())return;if(!queue.length){msg.textContent='任务队列为空，请先添加标签';msg.style.color='#ff9a8f';return}request('/api/mission',{targets:queue.map(q=>q.name),loop:document.getElementById('loopChk').checked})}
+for(const p of INIT.waypoints){const b=document.createElement('button');b.className='way';b.dataset.name=p.name;b.innerHTML=`<b>＋ ${esc(p.label)}</b><small>${esc(p.name)} · (${(+p.x).toFixed(2)}, ${(+p.y).toFixed(2)})</small>`;b.onclick=()=>addQuery(p.label);document.getElementById('ways').appendChild(b);const opt=document.createElement('option');opt.value=p.label;document.getElementById('labels').appendChild(opt)}
+document.getElementById('addBtn').onclick=()=>{const inp=document.getElementById('query');addQuery(inp.value);if(wpByKey.has(inp.value.trim().toLowerCase()))inp.value=''};
+document.getElementById('query').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();document.getElementById('addBtn').click()}});
+document.getElementById('clearBtn').onclick=()=>{if(!isMissionBusy()){queue=[];renderQueue();render()}};
+document.getElementById('runBtn').onclick=runMission;
+document.getElementById('stopBtn').onclick=()=>request('/api/stop');
+document.getElementById('closeBtn').onclick=()=>{if(confirm('结束本次 MuJoCo 控制会话？'))request('/api/shutdown')};
+async function poll(){try{const r=await fetch('/api/state',{cache:'no-store'});if(r.ok){const prevBusy=isMissionBusy();state=await r.json();if(!queueInitialized&&state.mission){queueInitialized=true;queue=state.mission.targets.map(t=>({name:t.name,label:t.label,...(wpByKey.get(t.name.toLowerCase())||{x:0,y:0})}));document.getElementById('loopChk').checked=!!state.mission.loop;renderQueue()}render()}}catch(e){stateEls.badge.textContent='已断开';stateEls.badge.className='badge failed';stateEls.line.textContent='无法连接本地控制服务（会话可能已结束）'}}
+drawMap();renderQueue();poll();setInterval(poll,300);
 </script></body></html>
 """
 
@@ -592,7 +660,10 @@ def make_handler(html_text, control):
                 if n > 1000000:
                     raise ValueError("body too large")
                 body = json.loads(self.rfile.read(n) or b"{}")
-                if self.path == "/api/goto":
+                if self.path == "/api/mission":
+                    targets = body.get("targets")
+                    self._json(control.submit_mission(targets, bool(body.get("loop", False))))
+                elif self.path == "/api/goto":
                     query = body.get("query", body.get("label", body.get("name", "")))
                     self._json(control.submit_goto(query))
                 elif self.path == "/api/stop":
@@ -617,7 +688,14 @@ def build_web_arg_parser():
     p.add_argument("--web-port", type=int, default=8766, help="local dashboard port (default 8766; auto increments if busy)")
     p.add_argument("--no-browser", action="store_true", help="do not auto-open browser")
     p.add_argument("--sequence", nargs="+", default=None,
-                   help="optional labels/names to dispatch in order and exit (headless regression/demo mode)")
+                   help="optional task queue labels/names to run and exit (may repeat; headless regression/demo mode)")
+    p.add_argument("--sequence-loop", action="store_true",
+                   help="with --sequence, repeat the queue until --max-cycles or Ctrl+C/stop")
+    p.add_argument("--max-cycles", type=int, default=None,
+                   help="optional safety limit for --sequence --sequence-loop (number of complete queue passes)")
+    p.add_argument("--web-path-mode", choices=("cycle", "direct"), default="cycle",
+                   help="cycle (default): between targets follow validated neighboring waypoint legs in route order; "
+                        "direct: plan an arbitrary A* leg straight from current pose to each requested target")
     return p
 
 
@@ -648,25 +726,26 @@ def main(argv=None):
         args.waypoints = str(_auto_default("waypoints.yaml", "demo_waypoints.yaml"))
     if args.sequence is not None and not args.sequence:
         raise SystemExit("--sequence needs at least one label/name")
+    if args.sequence_loop and not args.sequence:
+        raise SystemExit("--sequence-loop requires --sequence")
+    if args.max_cycles is not None and (not args.sequence or not args.sequence_loop):
+        raise SystemExit("--max-cycles requires --sequence and --sequence-loop")
+    if args.max_cycles is not None and args.max_cycles < 1:
+        raise SystemExit("--max-cycles must be >= 1")
     started = time.time()
     runner = PatrolRunner(args)
     wps = runner.route["waypoints"]
+    wp_index = {w["name"]: i for i, w in enumerate(wps)}
     first = wps[0]
     for wp in wps:
         if not runner.gridmap.is_free_world(wp["x"], wp["y"]):
             raise SystemExit(f"[web_patrol] waypoint {wp['name']}「{wp['label']}」 is blocked in inflated grid.")
     control = InteractiveControl(wps)
-    if args.sequence:
-        try:
-            control.submit_goto(args.sequence[0])
-        except (ValueError, UnknownWaypoint) as exc:
-            print(f"[web_patrol] {exc}", flush=True)
-            return 2
 
-    # Fail fast on invalid labels before opening a GUI/browser.
     summary = {
         "service": "LIMO label dispatch", "map_yaml": str(runner.map_yaml),
         "waypoints_yaml": str(runner.waypoints_path), "frame_id": "map",
+        "web_path_mode": args.web_path_mode,
         "waypoints": [{"name": w["name"], "label": w["label"], "x": w["x"], "y": w["y"]} for w in wps],
     }
     env = LimoEnv(runner.scene_xml, dt=args.control_dt, render=False,
@@ -678,14 +757,10 @@ def main(argv=None):
     if not args.headless:
         viewer = runner._make_viewer(env, wps, None)
         if viewer is not None:
-            # Start paused until user dispatch; realtime pacing anchored at start.
+            # Start paused until user submits a task; pacing is re-anchored per leg.
             env.set_realtime_factor(args.realtime_factor)
         else:
             env.viewer = None
-    if args.sequence:
-        control.set_state(message="自动序列已排队：" + " → ".join(args.sequence))
-    else:
-        control.set_state(status="ready", message="等待标签指令：输入标签或点击按钮，小车将从当前位置自主前往", current_target=None)
 
     html_text = _build_dashboard_html(runner, control.snapshot()["waypoints"])
     Handler = make_handler(html_text, control)
@@ -701,15 +776,32 @@ def main(argv=None):
     url = f"http://127.0.0.1:{port}/"
     server_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.15}, daemon=True)
     server_thread.start()
+
+    sequence_success = False
+    if args.sequence:
+        try:
+            control.submit_mission(args.sequence, loop=args.sequence_loop)
+        except (ValueError, UnknownWaypoint, RuntimeError) as exc:
+            env.close()
+            server.shutdown()
+            server.server_close()
+            print(f"[web_patrol] {exc}", flush=True)
+            return 2
+        loop_text = "（循环执行）" if args.sequence_loop else "（执行一次）"
+        control.set_state(message="自动任务已排队" + loop_text + "：" + " → ".join(args.sequence))
+    else:
+        control.set_state(status="ready", message="等待任务：在网页点击/输入标签加入队列，可重复添加，再点“开始任务”", current_target=None)
+
     print(f"[web_patrol] map={runner.map_yaml.name} waypoints={runner.waypoints_path.name} scene_sites={runner.scene_stats.get('waypoint_sites', 0)}", flush=True)
     print("[web_patrol] 标签目录：" + "，".join(f"{w['name']}→{w['label']}" for w in wps), flush=True)
     print(f"[web_patrol] 网页控制台：{url}", flush=True)
+    print(f"[web_patrol] 路径模式：{args.web_path_mode}（cycle=沿已验收相邻巡检段顺序绕行到目标；direct=当前位姿直接A*）", flush=True)
     if viewer is not None:
         print(f"[web_patrol] MuJoCo 实时窗口已打开；播放倍率 --realtime-factor={args.realtime_factor}", flush=True)
     else:
         print("[web_patrol] headless 模式：无 MuJoCo 窗口，后台加速运行；按 Ctrl+C 结束。", flush=True)
     if args.sequence:
-        print(f"[web_patrol] 自动派发序列：{args.sequence}", flush=True)
+        print(f"[web_patrol] 自动任务队列：{args.sequence}；loop={args.sequence_loop} max_cycles={args.max_cycles}", flush=True)
     if not args.no_browser:
         try:
             webbrowser.open(url, new=2)
@@ -717,8 +809,8 @@ def main(argv=None):
             pass
 
     handled_rev = 0
-    seq_index = 0
-    seq_failed = False
+    current_node_idx = 0       # robot starts at waypoint 0 (W1)
+    auto_failed = False
     interrupted = False
     try:
         while True:
@@ -726,8 +818,8 @@ def main(argv=None):
                 handled = control.take_pending(handled_rev)
                 if handled is not None:
                     handled_rev = handled["revision"]
-                    env.zero_control()
-                control.set_state(status="closed", message="会话已结束，零速停车")
+                env.zero_control()
+                control.set_state(status="closed", message="会话已结束，零速停车", current_target=None)
                 break
             if viewer is not None and not viewer.is_running():
                 control.request_shutdown()
@@ -749,40 +841,144 @@ def main(argv=None):
                 env.zero_control()
                 control.update_pose(env.get_state(), env.sim_time)
                 if req.get("revision") == control.revision:
-                    control.set_state(status="stopped", message="已下发零速并停车，等待下一条标签指令", current_target=None)
+                    control.set_state(status="stopped", message="已下发零速并停车；队列已保留，可重新点“开始任务”", current_target=None)
                 continue
-            goal_wp = control.find_waypoint(req["name"])
-            control.set_state(status="moving", message=f"正在前往 {goal_wp['name']}「{goal_wp['label']}」…",
-                              current_target={"name": goal_wp["name"], "label": goal_wp["label"]})
-            state = env.get_state()
-            result = _run_to_waypoint(runner, env, state, viewer, goal_wp, req, control)
-            control.record_result(result)
-            state = result.get("final_state", state)
-            print(f"[web_patrol] {'到达' if result.get('success') else ('被接管' if result.get('superseded') else '失败')} "
-                  f"{goal_wp['name']}「{goal_wp['label']}」 dist={result.get('arrival_distance_m')} "
-                  f"success={result.get('success')} collisions={result.get('collision_steps')} "
-                  f"replans={result.get('replans')} sim_time={env.sim_time:.2f}s", flush=True)
-            if args.sequence:
-                if result.get("success") and not result.get("superseded"):
-                    seq_index += 1
-                    if seq_index < len(args.sequence):
-                        try:
-                            control.submit_goto(args.sequence[seq_index])
-                        except (ValueError, UnknownWaypoint) as exc:
-                            print(f"[web_patrol] 序列标签错误：{exc}", flush=True)
-                            seq_failed = True
-                            break
+
+            if req["action"] != "mission":
+                continue
+            mission_id = int(req["mission_id"])
+            targets = req["targets"]
+            loop_enabled = bool(req["loop"])
+            requested_position = 0
+            completed_targets = 0
+            completed_legs_local = 0
+            completed_cycles = 0
+            mission_failed = False
+            mission_superseded = False
+            mission_finished = False
+
+            control.update_mission(mission_id, state="running", target_index=0,
+                                   completed_targets=0, completed_legs=0, cycles=0)
+            print(f"[web_patrol] 任务#{mission_id} 开始：{len(targets)} 个选定节点，loop={loop_enabled}，"
+                  + " → ".join(f"{t['name']}「{t['label']}」" for t in targets), flush=True)
+
+            while not mission_finished and not mission_failed and not mission_superseded:
+                requested = targets[requested_position]
+                target_wp = control.find_waypoint(requested["name"])
+                target_idx = wp_index[target_wp["name"]]
+
+                # Build physical legs for this requested target.
+                # cycle: only forward neighboring waypoint edges validated by annotation/original patrol.
+                if args.web_path_mode == "cycle" and runner.route.get("loop", True):
+                    if target_idx == current_node_idx:
+                        stop_indices = [target_idx]
                     else:
+                        stop_indices, k = [], current_node_idx
+                        for _ in range(len(wps)):
+                            k = (k + 1) % len(wps)
+                            stop_indices.append(k)
+                            if k == target_idx:
+                                break
+                else:
+                    stop_indices = [target_idx]
+
+                for stop_pos, stop_idx in enumerate(stop_indices):
+                    goal_wp = wps[stop_idx]
+                    is_via = stop_idx != target_idx
+                    leg_number = completed_legs_local + 1
+                    phase_word = "循环" if loop_enabled else "顺序"
+                    where = f"第 {requested_position + 1}/{len(targets)} 项 {target_wp['name']}「{target_wp['label']}」"
+                    if is_via:
+                        detail = f"前往 {where}（途经 {goal_wp['name']}「{goal_wp['label']}」）…"
+                    else:
+                        detail = f"前往 {where}…"
+                    control.update_mission(mission_id, state="looping" if loop_enabled else "running",
+                                           target_index=requested_position, completed_targets=completed_targets,
+                                           completed_legs=completed_legs_local, cycles=completed_cycles)
+                    control.set_state(status="looping" if loop_enabled else "moving",
+                                      message=f"{phase_word}任务：{detail}",
+                                      current_target={"name": goal_wp["name"], "label": goal_wp["label"]})
+                    leg_req = {
+                        "action": "goto", "revision": req["revision"], "name": goal_wp["name"],
+                        "label": goal_wp["label"], "query": requested.get("query", requested["label"]),
+                        "mission_id": mission_id, "mission_target_index": requested_position + 1,
+                        "mission_target_label": requested["label"], "via": is_via, "mission_leg": leg_number,
+                    }
+                    state = env.get_state()
+                    result = _run_to_waypoint(runner, env, state, viewer, goal_wp, leg_req, control)
+                    control.record_result(result)
+                    state = result.get("final_state", state)
+                    print(f"[web_patrol] {'到达' if result.get('success') else ('被接管' if result.get('superseded') else '失败')} "
+                          f"{goal_wp['name']}「{goal_wp['label']}」{'（途经）' if is_via else ''} dist={result.get('arrival_distance_m')} "
+                          f"success={result.get('success')} collisions={result.get('collision_steps')} "
+                          f"replans={result.get('replans')} sim_time={env.sim_time:.2f}s", flush=True)
+                    if result.get("superseded"):
+                        mission_superseded = True
                         break
-                elif not result.get("superseded"):
-                    seq_failed = True
+                    if not result.get("success"):
+                        mission_failed = True
+                        control.update_mission(mission_id, state="failed", completed_targets=completed_targets,
+                                               completed_legs=completed_legs_local, cycles=completed_cycles)
+                        control.set_state(status="failed",
+                                          message=f"任务失败于 {goal_wp['name']}「{goal_wp['label']}」：{result.get('failure_reason', 'unknown')}",
+                                          current_target=None)
+                        break
+                    completed_legs_local += 1
+                    current_node_idx = stop_idx
+                    if not is_via:
+                        completed_targets += 1
+                        requested_position += 1
+                        if requested_position >= len(targets):
+                            if loop_enabled:
+                                completed_cycles += 1
+                                if args.sequence and args.max_cycles is not None and completed_cycles >= args.max_cycles:
+                                    mission_finished = True
+                                    break
+                                # Start next pass from the beginning of the same queue.
+                                requested_position = 0
+                                print(f"[web_patrol] 循环任务#{mission_id} 完成第 {completed_cycles} 轮，回到队列第一项继续", flush=True)
+                            else:
+                                mission_finished = True
+                                break
+                    control.update_mission(mission_id, target_index=requested_position,
+                                           completed_targets=completed_targets,
+                                           completed_legs=completed_legs_local, cycles=completed_cycles)
+
+            if mission_superseded:
+                # A newer mission/stop already updated status; just continue outer loop.
+                continue
+            if mission_failed:
+                if args.sequence:
+                    auto_failed = True
                     break
+                continue
+            if mission_finished:
+                if loop_enabled and args.max_cycles is not None and completed_cycles >= args.max_cycles:
+                    done_message = (f"循环任务完成：已循环 {completed_cycles} 轮、到达选定节点 {completed_targets} 次，"
+                                    f"达到自动轮数上限 --max-cycles={args.max_cycles}")
+                else:
+                    done_message = f"任务完成：已按顺序到达全部 {completed_targets} 个选定节点，共走 {completed_legs_local} 个相邻路段"
+                control.update_mission(mission_id, state="completed", target_index=(requested_position if loop_enabled else max(0, len(targets) - 1)),
+                                       completed_targets=completed_targets, completed_legs=completed_legs_local,
+                                       cycles=completed_cycles)
+                control.set_state(status="arrived", message=done_message, current_target=None)
+                print(f"[web_patrol] {done_message}", flush=True)
+                if args.sequence:
+                    sequence_success = True
+                    break
+                # Interactive mission done: wait for next mission (control remains alive).
+                continue
     except KeyboardInterrupt:
         interrupted = True
         print("\n[web_patrol] 收到 Ctrl+C，正在停车并关闭…", flush=True)
     finally:
         try:
             env.zero_control()
+        except Exception:
+            pass
+        try:
+            if control.mission is not None and control.mission.get("state") in ("queued", "running", "looping"):
+                control.update_mission(control.mission["id"], state="stopped")
         except Exception:
             pass
         try:
@@ -798,22 +994,27 @@ def main(argv=None):
 
     report = dict(summary)
     report.update({
-        "mode": "interactive_label_dispatch", "sequence": args.sequence,
-        "success": bool(not seq_failed and (args.sequence is None or len(control.history) >= len(args.sequence) and all(h.get("success") for h in control.history))),
-        "interrupted": interrupted, "total_sim_time_s": float(env.sim_time),
+        "mode": "interactive_label_queue",
+        "sequence": args.sequence, "sequence_loop": args.sequence_loop,
+        "max_cycles": args.max_cycles, "interrupted": interrupted,
+        "success": bool(sequence_success if args.sequence else (not auto_failed and not interrupted)),
+        "total_sim_time_s": float(env.sim_time),
         "total_control_steps": int(round(env.sim_time / env.dt)),
         "collision_free": bool(runner.collision_free and runner.total_collision_steps == 0),
         "collision_steps": int(runner.total_collision_steps), "plans_total": int(runner.plan_counter),
-        "commands": control.history, "wall_time_s": float(time.time() - started),
+        "mission_summary": control.snapshot()["mission"],
+        "history": list(control.history), "wall_time_s": float(time.time() - started),
     })
+    # Keep old ``commands`` key for reports/scripts that consumed the first WIP.
+    report["commands"] = report["history"]
     if args.log_commands:
         report["commands_log"] = runner.commands_log
     report_path = Path(args.report).expanduser().resolve()
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"[web_patrol] report={report_path} commands={len(control.history)} total_sim_time={env.sim_time:.2f}s", flush=True)
+    print(f"[web_patrol] report={report_path} legs={len(control.history)} total_sim_time={env.sim_time:.2f}s", flush=True)
     if args.sequence:
-        return 1 if seq_failed else 0
+        return 1 if auto_failed else 0
     return 0
 
 
