@@ -29,6 +29,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import mujoco
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,6 +38,7 @@ if str(ROOT) not in sys.path:
 
 from control.mpc_casadi import MPCController  # noqa: E402
 from env.limo_env import LimoEnv  # noqa: E402
+from env.robot import LimoRobot  # noqa: E402
 from scripts.run_patrol import (  # noqa: E402
     PatrolRunner,
     _auto_default,
@@ -48,6 +50,43 @@ from utils.utils import wrap_pi  # noqa: E402
 
 class UnknownWaypoint(LookupError):
     pass
+
+
+class RolloutSafetyGuard:
+    """Predictive obstacle guard around the interactive MPC command.
+
+    The real MuJoCo state (including skid/friction dynamics) is copied to a
+    scratch ``MjData`` and stepped for a short candidate rollout.  A candidate
+    command is accepted only if every control substep keeps the robot center in
+    the base inflated free space and causes no ``ob_*`` contact.  This catches
+    corner cutting that pure reference tracking is about to cause.
+    """
+
+    def __init__(self, env, gridmap, horizon_steps=8):
+        self.model = env.model
+        self.actual = env.data
+        self.env = env
+        self.gridmap = gridmap
+        self.frame_skip = int(env.frame_skip)
+        self.horizon_steps = int(horizon_steps)
+        self.scratch = mujoco.MjData(self.model)
+        self.robot = LimoRobot(self.model, self.scratch,
+                               max_v=env.robot.max_v, max_w=env.robot.max_w)
+
+    def safe(self, v, w, horizon_steps=None):
+        """Return True iff holding (v,w) for the rollout stays collision-free."""
+        steps = self.horizon_steps if horizon_steps is None else int(horizon_steps)
+        mujoco.mj_copyData(self.scratch, self.model, self.actual)
+        for _ in range(steps):
+            for _ in range(self.frame_skip):
+                self.robot.set_ctrl(float(v), float(w))
+                mujoco.mj_step(self.model, self.scratch)
+            if self.robot.is_collid():
+                return False
+            pos = self.robot.get_pos()
+            if not self.gridmap.is_free_world(float(pos[0]), float(pos[1])):
+                return False
+        return True
 
 
 class InteractiveControl:
@@ -373,6 +412,8 @@ def _run_to_waypoint(runner, env, state, viewer, goal_wp, request, control):
     seg_time += p_time
     if abs(p_err) > args.pivot_tol_deg + 0.5:
         failure_reason = "pivot timeout"
+    guard = RolloutSafetyGuard(env, runner.gridmap, horizon_steps=8) if getattr(args, "rollout_guard", True) else None
+    guard_events = 0
 
     while failure_reason is None and seg_time < args.max_segment_time:
         if check_abort():
@@ -410,14 +451,41 @@ def _run_to_waypoint(runner, env, state, viewer, goal_wp, request, control):
         v_app = float(np.clip(v_mpc * args.v_gain, 0.0, env.robot.max_v))
         w_boost = args.w_boost * math.tanh(w_mpc / max(1e-6, args.w_boost_scale))
         w_app = float(np.clip(args.w_gain * w_mpc + w_boost, -env.robot.max_w, env.robot.max_w))
-        state, collided = env.step((v_app, w_app))
+        v_cmd, w_cmd = v_app, w_app
+        commanded_mode = "mpc"
+        if guard is not None and not guard.safe(v_cmd, w_cmd):
+            chosen = None
+            # 1) Try slowing down while keeping the MPC steering.
+            for scale in (0.70, 0.45, 0.25):
+                if guard.safe(v_cmd * scale, w_cmd):
+                    chosen = (v_cmd * scale, w_cmd)
+                    break
+            # 2) Still unsafe: stop forward motion and rotate on the spot
+            # toward a farther lookahead tangent so we do not cut inside.
+            if chosen is None:
+                ahead_idx = min(len(traj.xy) - 1, idx + max(1, int(0.22 / traj.ds)))
+                heading_ahead = float(traj.yaw[ahead_idx])
+                err_ahead = float(wrap_pi(heading_ahead - state[2]))
+                w_turn = float(np.clip(3.2 * err_ahead, -min(0.90, env.robot.max_w), min(0.90, env.robot.max_w)))
+                if abs(w_turn) > 0.05 and guard.safe(0.0, w_turn):
+                    chosen = (0.0, w_turn)
+                elif guard.safe(0.0, w_cmd):
+                    chosen = (0.0, w_cmd)
+                elif guard.safe(0.0, 0.0):
+                    chosen = (0.0, 0.0)
+                else:
+                    chosen = (0.0, 0.0)
+            v_cmd, w_cmd = chosen
+            commanded_mode = "guard"
+            guard_events += 1
+        state, collided = env.step((v_cmd, w_cmd))
         seg_time += env.dt
         seg_collisions += int(bool(collided))
         control.update_pose(state, env.sim_time)
         if args.log_commands:
             runner.commands_log.append([float(state[0]), float(state[1]), float(state[2]),
-                                        float(v_mpc), float(w_mpc), v_app, w_app,
-                                        float(dist_goal), "mpc"])
+                                        float(v_mpc), float(w_mpc), float(v_cmd), float(w_cmd),
+                                        float(dist_goal), commanded_mode])
         if viewer is not None:
             try:
                 viewer.draw_point([state[0], state[1], 0.02], size=0.009,
@@ -508,6 +576,7 @@ def _run_to_waypoint(runner, env, state, viewer, goal_wp, request, control):
         astar_grid=getattr(traj, "planning_grid", "base"),
         replans=int(replans), collision_steps=int(seg_collisions), pivot=pivot_info,
         failure_reason=failure_reason, planned_steps=int(runner.plan_counter - plan_count_before),
+        safety_guard_events=int(guard_events),
     )
 
 
@@ -554,7 +623,7 @@ table{width:100%;border-collapse:collapse;font-size:12px}th,td{padding:4px 5px;b
    <ol id="queueList" class="queue"></ol>
    <div class="bar"><button class="primary" id="runBtn">开始任务</button><button class="quiet" id="clearBtn">清空队列</button><button class="stop" id="stopBtn">立即停止</button></div>
    <label class="check"><input type="checkbox" id="loopChk"> 循环执行（到队列末尾后回到第一项继续，直到点击“立即停止”）</label>
-   <div class="muted">小车从当前位置自动沿已验收的相邻巡检路段前往所选目标；每到一个选定节点停稳并记录后继续下一项。未勾选循环则整队执行一次后停下。</div>
+   <div class="muted">每个选定目标都从当前位置用 A* 重新规划绕障路径，只到达队列中的节点，不绕道未选节点；MuJoCo 滚动安全层会提前减速/原地转向，防止转弯切内角。每到一个选定节点停稳并记录后继续下一项。未勾选循环则整队执行一次后停下。</div>
   </div>
  </div>
  <div class="right">
@@ -693,9 +762,12 @@ def build_web_arg_parser():
                    help="with --sequence, repeat the queue until --max-cycles or Ctrl+C/stop")
     p.add_argument("--max-cycles", type=int, default=None,
                    help="optional safety limit for --sequence --sequence-loop (number of complete queue passes)")
-    p.add_argument("--web-path-mode", choices=("cycle", "direct"), default="cycle",
-                   help="cycle (default): between targets follow validated neighboring waypoint legs in route order; "
-                        "direct: plan an arbitrary A* leg straight from current pose to each requested target")
+    p.add_argument("--web-path-mode", choices=("direct", "cycle"), default="direct",
+                   help="direct (default): for every requested target plan an obstacle-avoiding A* path from the current pose; "
+                        "no unrequested labeled waypoint is visited as a stop. "
+                        "cycle: legacy option that detours through neighboring labeled waypoints in route order")
+    p.add_argument("--no-rollout-guard", dest="rollout_guard", action="store_false", default=True,
+                   help="disable the interactive MuJoCo rollout safety filter (not recommended)")
     return p
 
 
@@ -746,6 +818,7 @@ def main(argv=None):
         "service": "LIMO label dispatch", "map_yaml": str(runner.map_yaml),
         "waypoints_yaml": str(runner.waypoints_path), "frame_id": "map",
         "web_path_mode": args.web_path_mode,
+        "rollout_guard": bool(getattr(args, "rollout_guard", True)),
         "waypoints": [{"name": w["name"], "label": w["label"], "x": w["x"], "y": w["y"]} for w in wps],
     }
     env = LimoEnv(runner.scene_xml, dt=args.control_dt, render=False,
@@ -795,7 +868,8 @@ def main(argv=None):
     print(f"[web_patrol] map={runner.map_yaml.name} waypoints={runner.waypoints_path.name} scene_sites={runner.scene_stats.get('waypoint_sites', 0)}", flush=True)
     print("[web_patrol] 标签目录：" + "，".join(f"{w['name']}→{w['label']}" for w in wps), flush=True)
     print(f"[web_patrol] 网页控制台：{url}", flush=True)
-    print(f"[web_patrol] 路径模式：{args.web_path_mode}（cycle=沿已验收相邻巡检段顺序绕行到目标；direct=当前位姿直接A*）", flush=True)
+    print(f"[web_patrol] 路径模式：{args.web_path_mode}（direct=只去队列节点，逐段A*避障；cycle=旧版沿相邻点名绕行）"
+          f"；滚动安全守护={'on' if getattr(args, 'rollout_guard', True) else 'off'}", flush=True)
     if viewer is not None:
         print(f"[web_patrol] MuJoCo 实时窗口已打开；播放倍率 --realtime-factor={args.realtime_factor}", flush=True)
     else:
