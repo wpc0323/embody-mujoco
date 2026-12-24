@@ -33,6 +33,7 @@ if str(ROOT) not in sys.path:
 
 from planning.a_star import Astar
 from scripts.map_builder import DEFAULT_MARGIN, DEFAULT_ROBOT_RADIUS, load_map, load_map_info, to_gridmap
+from utils.waypoint_tags import normalize_label
 
 
 def wrap_angle(a):
@@ -49,7 +50,8 @@ def _turn_angle_deg(prev, cur, nxt):
 
 class AnnotationState:
     def __init__(self, map_yaml, out_path, loop=True, turn_threshold=30.0,
-                 snap_radius=0.12, robot_radius=DEFAULT_ROBOT_RADIUS, margin=DEFAULT_MARGIN):
+                 snap_radius=0.12, robot_radius=DEFAULT_ROBOT_RADIUS, margin=DEFAULT_MARGIN,
+                 load_existing=False):
         self.map_yaml = Path(map_yaml).expanduser().resolve()
         self.out_path = Path(out_path).expanduser().resolve()
         self.loop = bool(loop)
@@ -65,6 +67,36 @@ class AnnotationState:
         self.points = []
         self.saved = False
         self.lock = threading.Lock()
+        if load_existing:
+            self._load_existing()
+
+    def _load_existing(self):
+        """Open existing waypoints (old files without labels default to name)."""
+        if not self.out_path.is_file():
+            return
+        raw = yaml.safe_load(self.out_path.read_text(encoding="utf-8")) or {}
+        items = raw.get("waypoints") or []
+        loaded = []
+        for idx, item in enumerate(items):
+            snapped, err = self._snap_click(float(item["x"]), float(item["y"]))
+            if err:
+                raise ValueError(f"已有 {item.get('name', idx + 1)} 无法载入：{err}")
+            sx, sy = snapped
+            name = str(item.get("name", f"W{idx + 1}"))
+            candidate = {"x": float(sx), "y": float(sy)}
+            if loaded and self._astar_leg(loaded[-1], candidate) is None:
+                raise ValueError(f"已有路线 {loaded[-1]['name']}→{name} 在 A* 中不可达，不能载入")
+            label = normalize_label(item.get("label", name))
+            existing = next((p for p in loaded if str(p.get("label", p["name"])).casefold() == label.casefold()), None)
+            if existing is not None:
+                raise ValueError(f"已有路线中标签“{label}”重复（{existing['name']} 与 {name}）")
+            if any(str(p["name"]).casefold() == label.casefold() for p in loaded):
+                raise ValueError(f"已有路线中标签“{label}”与另一个点的点名冲突")
+            loaded.append({"name": name, "x": float(sx), "y": float(sy), "label": label})
+        if self.loop and len(loaded) >= 2 and self._astar_leg(loaded[-1], loaded[0]) is None:
+            raise ValueError("已有路线在 loop 模式下末点回起点不可达，不能载入")
+        self.points = loaded
+        self._refresh_labels_and_clearance()
 
     def _astar_leg(self, a, b):
         path, expansions = Astar((a["x"], a["y"]), (b["x"], b["y"]), self.grid)
@@ -91,6 +123,7 @@ class AnnotationState:
         n = len(self.points)
         for i, p in enumerate(self.points):
             p["name"] = f"W{i + 1}"
+            p.setdefault("label", p["name"])
             p["clearance_m"] = float(self.clearance[self.grid.coor_to_index((p["x"], p["y"]))])
             p["kind"] = "start" if i == 0 else "pass"
             p["turn_deg"] = None
@@ -166,9 +199,35 @@ class AnnotationState:
                 if self.loop and len(self.points) >= 1:
                     if self._astar_leg(candidate, self.points[0]) is None:
                         return self.payload(ok=False, message="该点回起点不可达，loop 路线无法闭合，未添加"), 409
+            candidate["label"] = f"W{len(self.points) + 1}"
             self.points.append(candidate)
             dist_shift = math.hypot(sx - float(x), sy - float(y))
-            return self.payload(ok=True, message=f"已添加新过程点；吸附位移 {dist_shift:.3f} m"), 200
+            return self.payload(ok=True, message=f"已添加新过程点（默认标签 {candidate['label']}）；吸附位移 {dist_shift:.3f} m"), 200
+
+    def set_label(self, name, label):
+        """Rename the user-facing tag of an existing labeled point."""
+        with self.lock:
+            if self.saved:
+                return self.payload(ok=False, message="已保存，不能再修改标签"), 409
+            try:
+                clean = normalize_label(label)
+            except ValueError as exc:
+                return self.payload(ok=False, message=str(exc)), 400
+            target = next((p for p in self.points if p["name"] == str(name)), None)
+            if target is None:
+                return self.payload(ok=False, message=f"找不到过程点 {name}"), 404
+            duplicate = next(
+                (p for p in self.points if p is not target and (
+                    str(p["name"]).casefold() == clean.casefold()
+                    or str(p.get("label", p["name"])).casefold() == clean.casefold()
+                )),
+                None,
+            )
+            if duplicate is not None:
+                return self.payload(ok=False, message=f"标签“{clean}”与 {duplicate['name']} 的点名/标签冲突，标签必须唯一（不区分大小写）"), 409
+            target["label"] = clean
+            self._refresh_labels_and_clearance()
+            return self.payload(ok=True, message=f"{target['name']} 已设置标签“{clean}”"), 200
 
     def undo(self):
         with self.lock:
@@ -190,6 +249,20 @@ class AnnotationState:
             for i, p in enumerate(self.points):
                 if not self.grid.is_free_world(p["x"], p["y"]) or self.grid.cell_status_at(p["x"], p["y"]) != 0:
                     return self.payload(ok=False, message=f"{p['name']} 不在安全空闲区，不能保存"), 400
+                try:
+                    clean = normalize_label(p.get("label", p["name"]))
+                except ValueError as exc:
+                    return self.payload(ok=False, message=f"{p['name']}：{exc}"), 400
+                key = clean.casefold()
+                conflict = next(
+                    (q["name"] for q in self.points if q is not p and (
+                        str(q["name"]).casefold() == key
+                        or str(q.get("label", q["name"])).casefold() == key
+                    )), None,
+                )
+                if conflict is not None:
+                    return self.payload(ok=False, message=f"标签“{clean}”与 {conflict} 的点名/标签冲突，必须唯一"), 409
+                p["label"] = clean
             for i, j in self._leg_specs():
                 if self._astar_leg(self.points[i], self.points[j]) is None:
                     return self.payload(ok=False, message=f"{self.points[i]['name']}->{self.points[j]['name']} 无可行路径"), 409
@@ -197,7 +270,7 @@ class AnnotationState:
             rows = []
             for p in self.points:
                 row = {"name": p["name"], "x": round(float(p["x"]), 6), "y": round(float(p["y"]), 6),
-                       "kind": p["kind"]}
+                       "kind": p["kind"], "label": p["label"]}
                 if p["turn_deg"] is not None:
                     row["turn_deg"] = round(float(p["turn_deg"]), 2)
                 row["clearance_m"] = round(float(p["clearance_m"]), 4)
@@ -220,7 +293,7 @@ HTML = r"""<!doctype html>
 <style>
 body{margin:0;background:#12161c;color:#e8edf2;font:14px/1.5 system-ui,"Microsoft YaHei",sans-serif}
 .wrap{display:flex;gap:18px;padding:16px;flex-wrap:wrap}
-.left{flex:0 0 auto}.right{flex:1 1 330px;max-width:440px}
+.left{flex:0 0 auto}.right{flex:1 1 390px;max-width:560px}
 h1{font-size:19px;margin:0 0 8px}.hint{color:#aab6c4;margin:4px 0}
 canvas{background:#20262e;border:1px solid #394451;border-radius:6px;cursor:crosshair;max-width:100%;height:auto;display:block}
 .bar{display:flex;gap:8px;margin:10px 0;flex-wrap:wrap}
@@ -235,12 +308,14 @@ button{border:0;border-radius:6px;padding:8px 14px;font-size:14px;font-weight:60
 .start{background:#11794d}.turn{background:#c06b12}.pass{background:#3b5f8a}
 table{width:100%;border-collapse:collapse;font-size:12px}th,td{padding:3px 4px;text-align:right;border-bottom:1px solid #2c3540}
 th:first-child,td:first-child{text-align:left}.legend span{margin-right:12px;white-space:nowrap}
+.label-input{width:92px;background:#0f1722;color:#e8edf2;border:1px solid #3b4b5d;border-radius:4px;padding:2px 5px;font:inherit}
+.label-input:focus{outline:2px solid #2e9bff;border-color:#2e9bff}
 .sw{display:inline-block;width:11px;height:11px;margin-right:4px;vertical-align:-1px;border:1px solid #555}
 </style></head><body>
 <div class="wrap">
  <div class="left">
   <h1>LIMO 巡检过程点标定</h1>
-  <div class="hint">左键按顺序点击关键点：<b>建议点在每个转弯处</b>。每点都会成为 run_patrol 的顺序到达点。</div>
+  <div class="hint">左键按顺序点击关键点：<b>建议点在每个转弯处</b>。每点都会成为 run_patrol 的顺序到达点；右侧可为每点填写唯一<b>标签</b>，保存后供网页控制器按标签点名导航。</div>
   <div class="hint legend"><span><i class="sw" style="background:#fff"></i>空闲</span><span><i class="sw" style="background:#888"></i>占用/墙</span><span><i class="sw" style="background:#657d80"></i>未知</span><span><i class="sw" style="background:#ff6a6a"></i>安全膨胀禁区</span><span><i class="sw" style="background:#20e585"></i>已标过程点</span></div>
   <canvas id="cv"></canvas>
   <div class="bar"><button id="undoBtn">撤销上一点 (Z)</button><button id="clearBtn">清空 (C)</button><button id="saveBtn">校验并保存 (S)</button></div>
@@ -248,7 +323,7 @@ th:first-child,td:first-child{text-align:left}.legend span{margin-right:12px;whi
  </div>
  <div class="right">
   <div class="card" id="summary"></div>
-  <div class="card"><b>过程点</b><div id="points"></div></div>
+  <div class="card"><b>过程点与标签</b><div class="hint">标签默认等于点名；可改成中文/英文语义名（≤32字符、不可重复）。</div><div id="points"></div></div>
   <div class="card"><b>A* 路径校验</b><div id="legs"></div></div>
  </div>
 </div>
@@ -317,7 +392,8 @@ function redraw(){
   const fill=p.kind==='turn'?'#ffb020':p.kind==='start'?'#18c980':'#2e9bff';
   ctx.beginPath();ctx.arc(px,py,7.5,0,Math.PI*2);ctx.fillStyle=fill;ctx.fill();ctx.lineWidth=1.6;ctx.strokeStyle='#071015';ctx.stroke();
   ctx.font='bold 12px sans-serif';ctx.textAlign='left';ctx.textBaseline='bottom';ctx.fillStyle='#17202a';
-  ctx.lineWidth=3;ctx.strokeStyle='rgba(255,255,255,.9)';ctx.strokeText(p.name+' '+p.kind,px+9,py-5);ctx.fillText(p.name+' '+p.kind,px+9,py-5);
+  const shownLabel=(p.label&&p.label!==p.name)?p.name+' ['+p.label+']':p.name+' '+p.kind;
+  ctx.lineWidth=3;ctx.strokeStyle='rgba(255,255,255,.9)';ctx.strokeText(shownLabel,px+9,py-5);ctx.fillText(shownLabel,px+9,py-5);
  });
 }
 function worldFromEvent(e){
@@ -326,6 +402,8 @@ function worldFromEvent(e){
  return {x:ox+px/S*res,y:oy+(H-py/S)*res};
 }
 function showMessage(text,ok=true){msg.textContent=text;msg.className=ok?'ok':'err';}
+function esc(v){return String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function setLabel(inp){api('/api/set_label',{name:inp.dataset.name,label:inp.value});}
 function render(){
  redraw();
  const ps=(state.waypoints||[]);
@@ -337,8 +415,8 @@ function render(){
  `<div class="row"><span>过程点数</span><b>${ps.length}</b></div>`+
  `<div class="row"><span>A* 总长</span><b>${total.toFixed(3)} m</b></div>`+
  `<div class="row"><span>吸附半径</span><span>${state.snap_radius} m</span></div>`;
- document.getElementById('points').innerHTML=ps.length?`<table><tr><th>点</th><th>类型</th><th>x / y [m]</th><th>转向角</th><th>净距</th></tr>`+
- ps.map(p=>`<tr><td><b>${p.name}</b></td><td><span class="pill ${p.kind}">${p.kind}</span></td><td>${(+p.x).toFixed(3)} / ${(+p.y).toFixed(3)}</td><td>${p.turn_deg==null?'—':(+p.turn_deg).toFixed(1)+'°'}</td><td>${(+p.clearance_m).toFixed(2)}m</td></tr>`).join('')+`</table>`:'<span style="color:#99a">还没有点。先点起点，再依次点每个转弯处。</span>';
+ document.getElementById('points').innerHTML=ps.length?`<table><tr><th>点名</th><th>标签（可编辑）</th><th>类型</th><th>x / y [m]</th><th>转角</th><th>净距</th></tr>`+
+ ps.map(p=>`<tr><td><b>${esc(p.name)}</b></td><td style="text-align:left"><input class="label-input" data-name="${esc(p.name)}" value="${esc(p.label||p.name)}" maxlength="32" title="修改后按 Enter 或移出焦点即更新标签" onchange="setLabel(this)" onkeydown="if(event.key==='Enter'){this.blur()}" ${state.saved?'disabled':''}></td><td><span class="pill ${p.kind}">${p.kind}</span></td><td>${(+p.x).toFixed(3)} / ${(+p.y).toFixed(3)}</td><td>${p.turn_deg==null?'—':(+p.turn_deg).toFixed(1)+'°'}</td><td>${(+p.clearance_m).toFixed(2)}m</td></tr>`).join('')+`</table>`:'<span style="color:#99a">还没有点。先点起点，再依次点每个转弯处。</span>';
  document.getElementById('legs').innerHTML=(state.legs||[]).length?`<table><tr><th>段</th><th>结果</th><th>规划长度</th><th>点数</th></tr>`+
  state.legs.map(l=>`<tr><td>${l.from}→${l.to}</td><td style="color:${l.ok?'#75e6a5':'#ff7b7b'}">${l.ok?'OK':'失败'}</td><td>${l.ok?l.length_m.toFixed(3)+'m':'—'}</td><td>${l.ok?l.points:'—'}</td></tr>`).join('')+`</table>`:'<span style="color:#99a">至少2个点后显示 A* 校验。</span>';
  document.getElementById('undoBtn').disabled=!ps.length||busy;document.getElementById('clearBtn').disabled=!ps.length||busy;
@@ -378,9 +456,12 @@ def main(argv=None):
     ap.add_argument("--margin", type=float, default=DEFAULT_MARGIN)
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--no-browser", action="store_true")
+    ap.add_argument("--load-existing", action="store_true",
+                    help="从 --out 已存在的 waypoints YAML 载入点和旧标签，只修改标签/增删点后再保存")
     args = ap.parse_args(argv)
     state = AnnotationState(args.map, args.out, args.loop, args.turn_threshold_deg,
-                            args.snap_radius, args.robot_radius, args.margin)
+                            args.snap_radius, args.robot_radius, args.margin,
+                            load_existing=args.load_existing)
     occ_up = state.occ[::-1, :]
     # Raw top-down bytes: 0 free,1 occupied,2 unknown,3 unused.
     display = np.full(state.occ.shape, 2, dtype=np.uint8)
@@ -420,6 +501,8 @@ def main(argv=None):
                 body = json.loads(self.rfile.read(n) or b"{}")
                 if self.path == "/api/add":
                     payload, code = state.add(body["x"], body["y"])
+                elif self.path == "/api/set_label":
+                    payload, code = state.set_label(body.get("name", ""), body.get("label", ""))
                 elif self.path == "/api/undo":
                     payload, code = state.undo()
                 elif self.path == "/api/clear":
@@ -447,7 +530,9 @@ def main(argv=None):
     print(f"[annotate] map={state.map_yaml}", flush=True)
     print(f"[annotate] 安全膨胀半径={state.grid.inflation_radius:.4f} m；世界坐标输出={state.out_path}", flush=True)
     print(f"[annotate] 浏览器打开: {url}", flush=True)
-    print("[annotate] 左键按顺序点过程点；Z/Backspace 撤销；C 清空；S 或页面按钮保存。", flush=True)
+    if state.points:
+        print(f"[annotate] 已载入 {len(state.points)} 个已有点及其标签，可直接在右侧修改标签。", flush=True)
+    print("[annotate] 左键按顺序点过程点；右侧可编辑各点唯一标签；Z/Backspace 撤销；C 清空；S 或页面按钮保存。", flush=True)
     print("[annotate] 保存成功后本地服务会自动退出；也可在本终端 Ctrl+C 放弃。", flush=True)
     if not args.no_browser:
         try:
@@ -462,7 +547,8 @@ def main(argv=None):
     finally:
         server.server_close()
     if state.saved:
-        print(f"[annotate] 已保存 {state.out_path}（{len(state.points)} 个过程点）", flush=True)
+        print(f"[annotate] 已保存 {state.out_path}（{len(state.points)} 个过程点："
+              + "，".join(f"{p['name']}→{p['label']}" for p in state.points) + "）", flush=True)
         return 0
     return 1
 
