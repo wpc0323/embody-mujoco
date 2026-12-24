@@ -47,6 +47,7 @@ from scripts.map_builder import (  # noqa: E402
     to_gridmap,
 )
 from utils.utils import interpolate_path, wrap_pi  # noqa: E402
+from utils.waypoint_tags import normalize_waypoints  # noqa: E402
 
 
 def load_waypoints(path):
@@ -56,20 +57,12 @@ def load_waypoints(path):
     frame_id = str(raw.get("frame_id", "map"))
     if frame_id != "map":
         raise ValueError(f"[patrol] waypoints frame_id must be 'map', got {frame_id!r}.")
-    waypoints = []
-    for idx, item in enumerate(raw.get("waypoints") or []):
-        name = str(item.get("name", chr(ord("A") + idx)))
-        wp = {"name": name, "x": float(item["x"]), "y": float(item["y"])}
-        if "yaw" in item and item["yaw"] is not None:
-            wp["yaw"] = float(item["yaw"])
+    waypoints = normalize_waypoints(raw.get("waypoints") or [])
+    for wp in waypoints:
         if not (np.isfinite(wp["x"]) and np.isfinite(wp["y"])):
-            raise ValueError(f"[patrol] waypoint {name} has non-finite coordinates.")
-        waypoints.append(wp)
+            raise ValueError(f"[patrol] waypoint {wp['name']} has non-finite coordinates.")
     if len(waypoints) < 2:
         raise ValueError("[patrol] need at least two waypoints for a patrol route.")
-    names = [w["name"] for w in waypoints]
-    if len(set(names)) != len(names):
-        raise ValueError("[patrol] waypoint names must be unique.")
     return {"frame_id": frame_id, "loop": bool(raw.get("loop", True)), "waypoints": waypoints}
 
 
@@ -327,11 +320,12 @@ class PatrolRunner:
         self.scene_xml = Path(args.scene).expanduser().resolve() if args.scene else (
             self.generated_dir / f"{stem}_scene.xml"
         )
+        self.route = load_waypoints(self.waypoints_path)
         self.scene_stats = build_scene(
             self.occupancy, self.info["resolution"], self.info["origin"], self.scene_xml,
             wall_height=args.wall_height, boundary=True,
+            waypoints=self.route["waypoints"],
         )
-        self.route = load_waypoints(self.waypoints_path)
         self.plan_counter = 0
         self.commands_log = []
         self.collision_free = True
@@ -416,11 +410,12 @@ class PatrolRunner:
             for idx, wp in enumerate(waypoints):
                 viewer.draw_point([wp["x"], wp["y"], 0.035], size=0.055,
                                   rgba=np.array([0.1, 0.9, 0.25, 1.0]))
-            z = 0.018
-            for i in range(0, len(traj.xy), max(1, int(0.04 / traj.ds))):
-                p = traj.xy[i]
-                viewer.draw_point([p[0], p[1], z], size=0.012,
-                                  rgba=np.array([0.1, 0.55, 1.0, 1.0]))
+            if traj is not None:
+                z = 0.018
+                for i in range(0, len(traj.xy), max(1, int(0.04 / traj.ds))):
+                    p = traj.xy[i]
+                    viewer.draw_point([p[0], p[1], z], size=0.012,
+                                      rgba=np.array([0.1, 0.55, 1.0, 1.0]))
             viewer.render()
             # Slow the *display* without changing controller timing or metrics.
             env.set_realtime_factor(self.args.realtime_factor)
@@ -483,6 +478,7 @@ class PatrolRunner:
             "scene_xml": str(self.scene_xml),
             "waypoints_yaml": str(self.waypoints_path),
             "frame_id": self.route["frame_id"],
+            "waypoint_labels": {wp["name"]: wp["label"] for wp in wps},
             "loop": loop,
             "laps_requested": int(max(1, args.laps)),
             "robot": {
