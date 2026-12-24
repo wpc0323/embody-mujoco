@@ -39,9 +39,11 @@ if str(ROOT) not in sys.path:
 from control.mpc_casadi import MPCController  # noqa: E402
 from env.limo_env import LimoEnv  # noqa: E402
 from env.robot import LimoRobot  # noqa: E402
+from planning.a_star import Astar  # noqa: E402
 from scripts.run_patrol import (  # noqa: E402
     PatrolRunner,
     _auto_default,
+    _shortcut_path,
     _trajectory_reference,
     build_arg_parser,
 )
@@ -273,8 +275,311 @@ class InteractiveControl:
             }
 
 
+def _run_to_waypoint_stopgo(runner, env, state, viewer, goal_wp, request, control):
+    """Conservative interactive driver: A* route -> safe straight segments -> stop & pivot.
+
+    The route consists only of obstacle-avoiding geometric corners produced by
+    A* + line-of-sight shortcut inside the inflated planning raster.  There are
+    no labeled-waypoint detours.  Each straight segment is driven slowly with
+    bearing feedback; at every planner corner the robot brakes, then rotates in
+    place to the next segment heading before moving forward.  Consequently it
+    never asks the car to carry speed through a tight arc around the pillar.
+    """
+    args = runner.args
+    active_rev = int(request["revision"])
+    goal_name, goal_label = goal_wp["name"], goal_wp["label"]
+    goal = np.array([goal_wp["x"], goal_wp["y"]], dtype=float)
+    initial_pose = [float(state[0]), float(state[1]), float(state[2])]
+
+    def result(ok, **extra):
+        base = {
+            "command_id": active_rev, "requested_query": request.get("query"),
+            "mission_id": request.get("mission_id", active_rev),
+            "mission_target_index": request.get("mission_target_index"),
+            "mission_target_label": request.get("mission_target_label"),
+            "via": bool(request.get("via", False)), "mission_leg": request.get("mission_leg"),
+            "target": goal_name, "target_label": goal_label, "from": initial_pose,
+            "final_state": [float(state[0]), float(state[1]), float(state[2])],
+            "sim_time_after_s": float(env.sim_time),
+            "success": bool(ok), "superseded": False, "collision_steps": 0, "replans": 0,
+        }
+        base.update(extra)
+        return base
+
+    def abort_requested():
+        return control.supersedes(active_rev) or control.is_closing()
+
+    if viewer is not None:
+        env.set_realtime_factor(args.realtime_factor)
+    guard = RolloutSafetyGuard(env, runner.gridmap, horizon_steps=6) if getattr(args, "rollout_guard", True) else None
+    guard_events = 0
+    seg_collisions = 0
+    replans = 0
+    seg_time = 0.0
+    pivot_time_total = 0.0
+    pivot_steps_total = 0
+    plan_count_before = runner.plan_counter
+
+    def stop_for_abort(reason="superseded"):
+        runner.total_collision_steps += seg_collisions
+        if seg_collisions:
+            runner.collision_free = False
+        return result(False, superseded=True, failure_reason=reason,
+                      collision_steps=int(seg_collisions), replans=int(replans),
+                      total_time_s=float(seg_time), arrival_distance_m=float(np.linalg.norm(goal - state[:2])),
+                      safety_guard_events=int(guard_events))
+
+    def draw_red_and_sync():
+        nonlocal viewer
+        if viewer is None:
+            return True
+        try:
+            viewer.draw_point([state[0], state[1], 0.02], size=0.009,
+                              rgba=np.array([0.95, 0.15, 0.1, 1.0]))
+            if viewer.is_running():
+                viewer.viewer.sync()
+            else:
+                raise RuntimeError("viewer closed")
+            return True
+        except Exception:
+            viewer = None
+            env.viewer = None
+            env.set_realtime_factor(None)
+            return False
+
+    # Already at the requested label: brake/dwell like the MPC path would.
+    dist_now = float(np.linalg.norm(goal - state[:2]))
+    if dist_now <= args.arrival_radius:
+        desired = float(goal_wp.get("yaw", state[2]))
+        herr_now = float(wrap_pi(desired - state[2]))
+        if abs(herr_now) > math.radians(args.max_heading_error_deg):
+            return result(False, failure_reason="already inside arrival radius but heading outside goal yaw tolerance",
+                          arrival_distance_m=dist_now, heading_error_deg=float(math.degrees(herr_now)),
+                          total_time_s=0.0, safety_guard_events=0)
+        n_d = max(1, int(round(args.dwell / env.dt)))
+        for _ in range(n_d):
+            if abort_requested() or control.is_closing():
+                return stop_for_abort()
+            state, collided = env.step((0.0, 0.0))
+            seg_collisions += int(bool(collided))
+            seg_time += env.dt
+            control.update_pose(state, env.sim_time)
+            if not draw_red_and_sync():
+                control.request_shutdown()
+                return stop_for_abort("viewer closed")
+        runner.total_collision_steps += seg_collisions
+        if seg_collisions:
+            runner.collision_free = False
+        d_final = float(np.linalg.norm(goal - state[:2]))
+        return result(bool(d_final <= args.acceptance_radius), arrival_distance_m=d_final,
+                      heading_error_deg=0.0, arrival_time_s=float(seg_time), total_time_s=float(seg_time),
+                      reference_length_m=0.0, reference_points=1, planned_astar_points=1,
+                      planning_method="astar_line_of_sight_stopgo", astar_grid="base", astar_expansions=0,
+                      collision_steps=int(seg_collisions), replans=0, pivot={"steps": 0, "time_s": 0.0, "heading_error_deg": 0.0},
+                      safety_guard_events=0, already_at_target=True,
+                      failure_reason=None if d_final <= args.acceptance_radius else "arrival tolerance not met")
+
+    def plan_corners():
+        search_grid = runner.path_grid if runner.path_grid.is_free_world(float(state[0]), float(state[1])) else runner.gridmap
+        raw, expansions = Astar((float(state[0]), float(state[1])), tuple(goal), search_grid)
+        grid_used = "padded" if search_grid is runner.path_grid else "base"
+        if raw is None and search_grid is not runner.gridmap:
+            raw, expansions = Astar((float(state[0]), float(state[1])), tuple(goal), runner.gridmap)
+            search_grid = runner.gridmap
+            grid_used = "base"
+        if raw is None:
+            raise RuntimeError("[web_patrol] A* found no collision-free route from current pose to target")
+        corners = _shortcut_path(raw, search_grid)
+        if len(corners) < 2:
+            raise RuntimeError("[web_patrol] zero-length A* route")
+        runner.plan_counter += 1
+        return corners, int(len(raw)), int(expansions), grid_used
+
+    def draw_plan(corners):
+        if viewer is None:
+            return
+        try:
+            for a, b in zip(corners[:-1], corners[1:]):
+                dist = float(np.linalg.norm(b - a))
+                n = max(2, int(math.ceil(dist / 0.04)))
+                for t in np.linspace(0.0, 1.0, n + 1):
+                    p = a + (b - a) * float(t)
+                    viewer.draw_point([p[0], p[1], 0.018], size=0.010,
+                                      rgba=np.array([0.1, 0.55, 1.0, 1.0]))
+            for p in corners[1:-1]:
+                viewer.draw_point([p[0], p[1], 0.024], size=0.020,
+                                  rgba=np.array([1.0, 0.72, 0.10, 1.0]))
+        except Exception:
+            pass
+
+    failure_reason = None
+    arrived = False
+    arrival_dist = None
+    heading_err = None
+    final_heading_ref = None
+    last_corners = None
+    last_raw_points = 0
+    last_expansions = 0
+    last_grid = "padded"
+    last_length = 0.0
+
+    while failure_reason is None and not arrived and seg_time < args.max_segment_time:
+        try:
+            corners, raw_count, expansions, grid_used = plan_corners()
+        except RuntimeError as exc:
+            failure_reason = str(exc)
+            break
+        last_corners, last_raw_points, last_expansions, last_grid = corners, raw_count, expansions, grid_used
+        last_length = float(np.sum(np.linalg.norm(np.diff(corners, axis=0), axis=1)))
+        draw_plan(corners)
+        need_replan = False
+        for k in range(1, len(corners)):
+            target_pt = corners[k]
+            is_final = (k == len(corners) - 1)
+            tol = float(args.arrival_radius if is_final else 0.030)
+            best_dist = float(np.linalg.norm(target_pt - state[:2]))
+            no_progress = 0.0
+            corner_reached = False
+            while not corner_reached and failure_reason is None and not need_replan:
+                if control.is_closing():
+                    return stop_for_abort()
+                if abort_requested():
+                    return stop_for_abort()
+                if seg_time >= args.max_segment_time:
+                    failure_reason = f"segment timeout ({args.max_segment_time:.1f}s)"
+                    break
+                dx, dy = float(target_pt[0] - state[0]), float(target_pt[1] - state[1])
+                dist = float(math.hypot(dx, dy))
+                if dist <= tol:
+                    corner_reached = True
+                    if is_final:
+                        arrived = True
+                        arrival_dist = dist
+                        final_heading_ref = float(math.atan2(dy, dx)) if dist > 1e-6 else float(state[2])
+                    break
+                bearing = float(math.atan2(dy, dx))
+                if is_final:
+                    final_heading_ref = float(goal_wp.get("yaw", bearing))
+                herr = float(wrap_pi(bearing - state[2]))
+                pivot_tol = math.radians(max(float(args.pivot_tol_deg) + 6.0, 12.0))
+                if abs(herr) > pivot_tol:
+                    # Stop forward motion and turn in place first.
+                    max_turn_w = float(min(args.pivot_max_w, env.robot.max_w, 0.90))
+                    w_rot = math.copysign(min(max_turn_w, args.pivot_min_w + args.pivot_kp * abs(herr)), herr)
+                    if guard is not None and not guard.safe(0.0, w_rot, horizon_steps=4):
+                        if guard.safe(0.0, 0.0, horizon_steps=4):
+                            w_rot = 0.0
+                        else:
+                            w_rot = 0.0
+                        guard_events += 1
+                    v_cmd, w_cmd = 0.0, float(w_rot)
+                    mode = "stopgo-pivot"
+                else:
+                    # Slow straight-line approach with bearing feedback.
+                    v_target = float(min(args.speed, max(0.080, 1.05 * dist)))
+                    v_target = float(np.clip(v_target * args.v_gain, 0.0, env.robot.max_v))
+                    w_target = float(np.clip(2.0 * herr, -0.75, 0.75))
+                    w_target = float(np.clip(w_target * args.w_gain, -env.robot.max_w, env.robot.max_w))
+                    v_cmd, w_cmd = v_target, w_target
+                    mode = "stopgo-drive"
+                    if guard is not None and not guard.safe(v_cmd, w_cmd):
+                        chosen = None
+                        for scale in (0.65, 0.40, 0.20):
+                            if guard.safe(v_cmd * scale, w_cmd):
+                                chosen = (v_cmd * scale, w_cmd)
+                                break
+                        if chosen is None:
+                            if guard.safe(0.0, w_target):
+                                chosen = (0.0, w_target)
+                            elif guard.safe(0.0, 0.0):
+                                chosen = (0.0, 0.0)
+                            else:
+                                chosen = (0.0, 0.0)
+                        v_cmd, w_cmd = chosen
+                        mode = "stopgo-guard"
+                        guard_events += 1
+                state, collided = env.step((float(v_cmd), float(w_cmd)))
+                seg_time += env.dt
+                if mode == "stopgo-pivot":
+                    pivot_steps_total += 1
+                    pivot_time_total += env.dt
+                seg_collisions += int(bool(collided))
+                control.update_pose(state, env.sim_time)
+                if args.log_commands:
+                    runner.commands_log.append([float(state[0]), float(state[1]), float(state[2]),
+                                                0.0, 0.0, float(v_cmd), float(w_cmd),
+                                                float(dist), mode])
+                if not draw_red_and_sync():
+                    control.request_shutdown()
+                    return stop_for_abort("viewer closed")
+                if collided:
+                    failure_reason = "collision with ob_* geometry"
+                    break
+                if dist < best_dist - 0.012:
+                    best_dist = dist
+                    no_progress = 0.0
+                else:
+                    no_progress += env.dt
+                if no_progress >= args.stuck_timeout and dist > tol:
+                    need_replan = True
+                    break
+            if need_replan or failure_reason is not None:
+                break
+        if arrived:
+            break
+        if failure_reason is not None:
+            break
+        if need_replan:
+            replans += 1
+            if replans > args.max_replans:
+                failure_reason = "stuck/off-path after repeated replans"
+                break
+            continue
+
+    if not arrived and failure_reason is None and seg_time >= args.max_segment_time:
+        failure_reason = f"segment timeout ({args.max_segment_time:.1f}s)"
+
+    if arrived:
+        n_d = max(1, int(round(args.dwell / env.dt)))
+        for _ in range(n_d):
+            if control.is_closing() or abort_requested():
+                return stop_for_abort()
+            state, collided = env.step((0.0, 0.0))
+            seg_time += env.dt
+            seg_collisions += int(bool(collided))
+            control.update_pose(state, env.sim_time)
+            if not draw_red_and_sync():
+                control.request_shutdown()
+                return stop_for_abort("viewer closed")
+        arrival_dist = float(np.linalg.norm(goal - state[:2]))
+        desired_yaw = float(goal_wp.get("yaw", state[2])) if goal_wp.get("yaw") is not None else (final_heading_ref if final_heading_ref is not None else float(state[2]))
+        heading_err = float(wrap_pi(state[2] - desired_yaw))
+        ok = bool(arrival_dist <= args.acceptance_radius and abs(heading_err) <= math.radians(args.max_heading_error_deg))
+        if not ok:
+            failure_reason = "arrival tolerance not met"
+    else:
+        ok = False
+
+    runner.total_collision_steps += seg_collisions
+    if seg_collisions:
+        runner.collision_free = False
+    return result(
+        ok, arrival_distance_m=float(arrival_dist if arrival_dist is not None else np.linalg.norm(goal - state[:2])),
+        heading_error_deg=None if heading_err is None else float(math.degrees(heading_err)),
+        arrival_time_s=float(seg_time), total_time_s=float(seg_time + args.dwell if ok else seg_time),
+        reference_length_m=float(last_length), reference_points=int(max(1, round(last_length / max(1e-9, args.reference_ds)))),
+        planned_astar_points=int(last_raw_points), planning_method="astar_line_of_sight_stopgo",
+        astar_grid=last_grid, astar_expansions=int(last_expansions), astar_corners=int(len(last_corners) if last_corners is not None else 0),
+        replans=int(replans), collision_steps=int(seg_collisions),
+        pivot={"steps": int(pivot_steps_total), "time_s": float(pivot_time_total), "heading_error_deg": 0.0},
+        safety_guard_events=int(guard_events), failure_reason=failure_reason,
+        planned_steps=int(runner.plan_counter - plan_count_before),
+    )
+
 def _run_to_waypoint(runner, env, state, viewer, goal_wp, request, control):
     """Plan from the current pose and track one dispatched waypoint; cancellable."""
+    if getattr(runner.args, "web_driver", "stopgo") == "stopgo" and runner.args.web_path_mode == "direct":
+        return _run_to_waypoint_stopgo(runner, env, state, viewer, goal_wp, request, control)
     args = runner.args
     active_rev = int(request["revision"])
     goal_name, goal_label = goal_wp["name"], goal_wp["label"]
@@ -623,7 +928,7 @@ table{width:100%;border-collapse:collapse;font-size:12px}th,td{padding:4px 5px;b
    <ol id="queueList" class="queue"></ol>
    <div class="bar"><button class="primary" id="runBtn">开始任务</button><button class="quiet" id="clearBtn">清空队列</button><button class="stop" id="stopBtn">立即停止</button></div>
    <label class="check"><input type="checkbox" id="loopChk"> 循环执行（到队列末尾后回到第一项继续，直到点击“立即停止”）</label>
-   <div class="muted">每个选定目标都从当前位置用 A* 重新规划绕障路径，只到达队列中的节点，不绕道未选节点；MuJoCo 滚动安全层会提前减速/原地转向，防止转弯切内角。每到一个选定节点停稳并记录后继续下一项。未勾选循环则整队执行一次后停下。</div>
+   <div class="muted">每个选定目标都从当前位置用 A* 重新规划绕障路径，只到达队列中的节点，不绕道未选节点；A* 的折线转弯处会自动停稳、原地转向再走下一段直线，避免切内角碰到柱子/墙。每到一个选定节点停稳并记录后继续下一项。未勾选循环则整队执行一次后停下。</div>
   </div>
  </div>
  <div class="right">
@@ -768,6 +1073,9 @@ def build_web_arg_parser():
                         "cycle: legacy option that detours through neighboring labeled waypoints in route order")
     p.add_argument("--no-rollout-guard", dest="rollout_guard", action="store_false", default=True,
                    help="disable the interactive MuJoCo rollout safety filter (not recommended)")
+    p.add_argument("--web-driver", choices=("stopgo", "mpc"), default="stopgo",
+                   help="direct-mode tracker: stopgo (default) drives A* line-of-sight straight segments, "
+                        "stops and pivots at each internal corner; mpc uses the previous continuous MPC tracker")
     return p
 
 
@@ -818,6 +1126,7 @@ def main(argv=None):
         "service": "LIMO label dispatch", "map_yaml": str(runner.map_yaml),
         "waypoints_yaml": str(runner.waypoints_path), "frame_id": "map",
         "web_path_mode": args.web_path_mode,
+        "web_driver": args.web_driver,
         "rollout_guard": bool(getattr(args, "rollout_guard", True)),
         "waypoints": [{"name": w["name"], "label": w["label"], "x": w["x"], "y": w["y"]} for w in wps],
     }
@@ -870,6 +1179,8 @@ def main(argv=None):
     print(f"[web_patrol] 网页控制台：{url}", flush=True)
     print(f"[web_patrol] 路径模式：{args.web_path_mode}（direct=只去队列节点，逐段A*避障；cycle=旧版沿相邻点名绕行）"
           f"；滚动安全守护={'on' if getattr(args, 'rollout_guard', True) else 'off'}", flush=True)
+    print(f"[web_patrol] 交互跟踪器：{args.web_driver}"
+          f"{'（A*安全直线段→折点停稳→原地转向→下一线段）' if args.web_driver == 'stopgo' else '（连续MPC）'}", flush=True)
     if viewer is not None:
         print(f"[web_patrol] MuJoCo 实时窗口已打开；播放倍率 --realtime-factor={args.realtime_factor}", flush=True)
     else:
