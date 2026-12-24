@@ -104,5 +104,6 @@ python test_track_image_opt.py --image media/case_scribble.png --headless
 - **报告与待办**：
   - [LIMO巡检_任务报告.md](LIMO巡检_任务报告.md)：我们做了什么、做到什么程度、具体怎么建图/标注/在MuJoCo运行、官方依据和 sim-to-real 差异。
   - [LIMO巡检_实车部署TODO.md](LIMO巡检_实车部署TODO.md)：后续真实小车闭环待做清单，本轮未实施。
+  - [LIMO巡检_方法算法与工具说明.md](LIMO巡检_方法算法与工具说明.md)：项目中用到的工具、方法与算法，说明是什么、为何选它、如何使用。
 
 阶段状态：**Gazebo/SLAM 建图 → 地图验收 → 关键点标定 → MuJoCo 五点闭环巡检全部通过自动验收；实车部署仍为待办。**
