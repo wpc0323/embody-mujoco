@@ -1,7 +1,7 @@
 # LIMO MuJoCo 巡检项目：方法、算法与工具说明
 
 配套阅读：[任务报告（做了什么、结果数据）](LIMO巡检_任务报告.md)  
-本文说明项目实际使用到的工具、方法与算法：**是什么、为什么选它、在本项目中怎么用**。已更新到第二阶段新增的标签标注、MuJoCo 标签转换、网页多节点任务队列/循环、直驱 A* 避障和停走式跟踪版本。未采用的方案不混入实现说明。
+本文说明项目实际使用到的工具、方法与算法：**是什么、为什么选它、在本项目中怎么用**。已更新到第二阶段标签/网页队列与停走式版本，并补充第三阶段实时感知扩展：MuJoCo 2D LiDAR、`/scan` 发布桥、实时动态障碍栅格与动态避障。未采用的方案不混入实现说明。
 
 ## 1 工具链总览
 
@@ -21,9 +21,13 @@
 | 手动遥控 | `teleop_twist_keyboard` | 人工开 Gazebo LIMO 建图 | 无需额外驱动；键控发 `/cmd_vel` Twist | `run_mapping.py` 手动模式新开终端运行；`i/,/j/l/k` 移动/停，`z` 降速 |
 | 可视化 | RViz2、MuJoCo `mujoco.viewer.launch_passive` | 看地图/激光/轨迹；看小车与路径 | 分别适合 ROS 地图调试与 MuJoCo 动力学展示 | `mapping.rviz` 固定 `map`；`MujocoViewer` 绘制绿色过程点、蓝色规划点、红色实际轨迹，GUI 慢放 |
 | 报告制图 | Matplotlib、python-docx | 实训/课程报告图表和 Word 文档 | 从真实 JSON/PGM 重绘数据图，避免手工误差 | 用真实 `my_map.*` 重画地图+A*；用巡检 JSON 画耗时/误差柱状图；生成 `.md`/`.docx` |
-| 自动测试 | 标准库 `unittest` + `subprocess` + `tempfile` | 回归模型、地图、巡检 | 无额外测试框架依赖，结果清晰，能进程级调用真实入口 | `test_limo_map.py` 11 项；子进程跑 `run_patrol.py --headless` 和 `check_map.py` 校验真实地图 |
+| 自动测试 | 标准库 `unittest` + `subprocess` + `tempfile` | 回归模型、地图、巡检、LiDAR与动态避障 | 无额外测试框架依赖，结果清晰，能进程级调用真实入口 | 原 `test_limo_map.py` 11 项 + 新增 `test_lidar_live.py` 6 项，共17项；局部 Windows Python3.12 / MuJoCo4.2 实测16.136 s全过 |
 | 网页标定与调度界面 | 标准库 `http.server.ThreadingHTTPServer` + HTML/CSS/JS Canvas + Fetch API；`threading.RLock/Condition` | 给点打标签、收集多节点队列、发任务/停止/查询；与 MuJoCo 仿真主线程交互 | 不引入 Flask/Node/PyQt，虚拟机已有浏览器即可；HTTP 服务只绑定 `127.0.0.1`；同一 Python 进程内线程共享控制状态但用锁/条件变量串行化 | 标定页默认端口 8765，导航控制台默认 8766；后台 HTTP 线程接收标签/队列操作，主线程唯一推动 `env.step` 和 `viewer.sync`，避免两个线程同时写 `MjData` |
 | 标签元数据与 MuJoCo 可视化站点 | PyYAML、模型内 `<site>`、sidecar JSON | 让用户标签一直从 waypoints 跟到 MuJoCo 场景和报告 | `site` 只做可视化，不参与质量/惯量/接触，不给仿真增加碰撞体；UTF-8 标签能直接存在 site 名，另存精确映射处理空格/特殊符号 | 每个点生成 `wp_<点名>__<标签slug>` 的球形 site，同时写 `<scene>.waypoint_tags.json`；`--load-existing` 可载入旧 waypoints 只改标签 |
+| MuJoCo 模拟2D LiDAR | MJCF `lidar_link` site + `mujoco.mj_multiRay` | 给 MuJoCo 巡检车提供实时平面测距，不依赖 ROS/Gazebo | 射线直接在世界几何上求交，静态墙柱和动态障碍一视同仁；单次120线只调用一次 `mj_multiRay`，实测微秒–百微秒级 | `env/mujoco_lidar.py` 的 `Lidar2D` 从 `lidar_link` 采样120线，覆盖360°、0.05–4.0 m，默认10 Hz（仿真时间）；可被 `LimoEnv.scan()`、`LiveObstacleMap` 和 `/scan` 桥使用 |
+| `/scan` 传输与 ROS 2桥 | 标准库 `socket`(UDP)、JSON、`sensor_msgs/LaserScan`、`rclpy`（仅桥进程） | 让其他 ROS 2 节点像消费真实/ Gazebo 雷达一样订阅MuJoCo激光 | MuJoCo `.venv` 是 Python3.12，ROS2 Humble的`rclpy`在系统Python3.10，不能混装；独立进程+本机UDP解耦，主流程不引入ROS依赖 | `env/ros_scan_publisher.py` + `scripts/ros2_scan_bridge.py`；`--publish-scan` 自动启动桥（或 `--no-scan-bridge` 手动），MuJoCo发UDP `127.0.0.1:8767`，桥发布 `/scan` |
+| 动态行人/障碍注入 | MuJoCo mocap 圆柱、`DynamicLimoEnv`、`PersonScenario` | 在非静态的同一仿真世界中检验实时避障，而非只用手写静态地图 | mocap物体按已知轨迹运动、不引入关节控制噪声；圆柱碰撞体同时参与 `mj_step` 接触与射线求交；场景注入写新XML不覆盖静态地图 | `env/dynamic_world.py`；`--dynamic-person standing|crossing` 生成橙色`dyn_person`，半径0.20 m、高0.90 m；`DynamicLimoEnv` 每个物理子步按仿真时间更新位姿 |
+| 动态障碍栅格与安全校验 | 命中点栅格化 + SciPy欧氏距离变换 + 三层动态代价 | 将实时LiDAR看到的`dyn_*`转成可规划的动态禁区，并容忍停走式厘米级跟踪误差 | 静态SLAM地图先验仍有效，无需每帧重建完整SLAM；动态只更新局部副本；基础安全层0.305 m比车体外接圆0.172 m多出约0.133 m | `env/live_avoidance.py` 的 `LiveObstacleMap`：只取`dyn_*`命中点的`hit_points`，EDT后产生 safety 0.305 / base planning 0.34 / padded 0.40 m三层；`is_free_world`、`segment_is_clear`按0.005 m采样校验 |
 | 可选录制 | `mediapy` | 原仓库视频写出 | 只用于保存 GIF/MP4，与实时 viewer 无关 | 未纳入硬依赖；`mujoco_visualization.py` 改为可选导入，GUI 不因缺它失败 |
 | Git 认证 | GitHub Fine-grained PAT（推送时） | 从虚拟机 `git push` | GitHub 禁用 HTTPS 账号密码；细粒度 token 只授权 `Contents: Read and write` 单个 fork | 只用于推送；`credential.helper cache --timeout=3600` 仅内存缓存 |
 
@@ -49,7 +53,7 @@
   - 读取 free joint `qpos[adr:adr+7]` 位置与四元数；yaw 用 `atan2(2(wz+xy),1-2(y²+z²))`，位置取 `qpos[adr:adr+3]`。
   - 命令限幅后按 `ω_left=(v−w·0.07)/0.045`、`ω_right=(v+w·0.07)/0.045` 写入四个轮执行器目标。
   - 方向约定：x 前、y 左、z 上；正 `w` 逆时针左转；左前/左后同侧同速、右前/右后同速。
-  - `is_collid()` 只在接触 geom 名以 `ob_*` 开头且一端属于本机器人几何体时判真；普通轮胎-地面接触不算碰撞。
+  - `is_collid()` 在接触 geom 名以 `ob_*` 或 `dyn_*` 开头且一端属于本机器人几何体时判真；普通轮胎-地面接触不算碰撞。`dyn_*` 是第三阶段实时避障的mocap动态障碍；静态巡检场景中没有该前缀物体，行为保持原样。
   - 轮速传感器用 `data.qvel[dof]` 直接读铰链角速度（对应 jointvel 传感器顺序）。
 
 ### 2.3 `LimoEnv` 时间步进与慢放
@@ -58,8 +62,8 @@
 - **为什么**：上游 MPC `dt=0.05` 与我们在 `run_patrol.py` 中 20 Hz 控制一致；把 200 Hz 物理与 20 Hz 控制解耦。
 - **怎么用**：
   - `reset([x,y,yaw])`：`mj_resetData` 后写 free joint 的 qpos 位置/四元数、清零 qpos/qvel/ctrl，再 `mj_forward` 刷新派生量。
-  - `step((v,w))`：循环 `robot.set_ctrl(v,w); mj_step(model,data)` 10 次，累计 `sim_time`；返回状态与是否碰到 `ob_*`。
-  - `set_realtime_factor(r)`：GUI 专用墙钟节流，目标墙钟 `t_wall = t_base + sim_time/r`；若提前完成则 `time.sleep(剩余)`。`r=1` 实时、`0.5` 半速、`0.4` 更慢；`None`（headless）全速。只影响显示，不改 `dt`、轨迹、控制器与报告指标。
+  - `step((v,w))`：循环 `robot.set_ctrl(v,w); mj_step(model,data)` 10 次，累计 `sim_time`；返回状态与是否碰到 `ob_*`/`dyn_*`。每个物理子步前有 `_before_physics_substep(t)`（供动态mocap物体更新），控制周期后 `_after_control_step()` 更新动态物体/派生状态并异步触发10 Hz LiDAR发布（详见第10章）。
+  - `set_realtime_factor(r)`：GUI 专用墙钟节流，目标墙钟 `t_wall = t_base + sim_time/r`；若提前完成则 `time.sleep(剩余)`。`r=1` 实时、`0.5` 半速、`0.4` 更慢；`None`（headless）全速。只影响显示，不改 `dt`、轨迹、控制器与报告指标；但 LiDAR 的墙钟发布频率会随播放倍率变化，见第10章。
 
 ### 2.4 模型数值验证方法
 
@@ -223,7 +227,7 @@
 ### 6.4 卡死/离轨恢复与安全停止
 
 - 监控：每步取路径最近距离 `nearest_dist`；若 `>max_deviation_m=0.35m` 或连续 `stuck_timeout=4s` 进度推进不足0.04m且未到目标→触发恢复。恢复：重规划 `Astar(当前状态→goal)`，重建参考，重新原地对准，重建MPC，`max_replans=4`；超过或A*无解结束该段失败。
-- 碰撞：每 `env.step`读 `robot.is_collid()`，累计 `collision_steps`；任一步碰到`ob_*`立即结束并置`collision_free=False`。段超时 `max_segment_time=100s`；每次循环/退出异常都 `finally env.zero_control()`。
+- 碰撞：每 `env.step`读 `robot.is_collid()`，累计 `collision_steps`；任一步碰到`ob_*`或第三阶段的动态`dyn_*`立即结束并置`collision_free=False`。段超时 `max_segment_time=100s`；每次循环/退出异常都 `finally env.zero_control()`。
 - 正式整圈：碰撞步0，重规划总次数0（恢复逻辑未触发）；仅作为异常保护存在。
 - 终止条件：`completed==len(target_seq)`（loop时5段）+所有段success+无碰撞；报告写入 `reports/patrol_run.json` 或 `--report` 指定文件；返回码0成功否则1。
 
@@ -249,11 +253,11 @@
 
 ## 8 测试、可视化与报告工具
 
-- **`unittest` 11项**：5项模型/运动（MJCF参数、命令映射、直行2m、原地90°、LimoEnv dt）；4项地图（demo 9点方向、膨胀半径和free、三段+回程A*连通、scene box对齐）；2项真实地图（check_map通过9/9、headless巡检指标），子进程返回码+JSON解析断言；固定版本环境确保可复现。测试中抓出 demo PGM y翻转与阈值边界问题。
+- **`unittest` 17项**：原 `test_limo_map.py` 11项（5项模型/运动；4项地图 demo 方向/膨胀/A*/场景盒对齐；2项真实地图质检与五点整圈，子进程退出码+JSON断言）；新增 `test_lidar_live.py` 6项（LIMO 2D LiDAR字段/空场/真实地图静态命中；动态 `dyn_person_hull` 命中与动态栅格叠加/清除；扫描 JSON/UDP/伪 `LaserScan` 字段合同；`standing` 与 `crossing` 两个实时动态避障集成场景）。本地 Windows Python3.12.14 + MuJoCo4.2.0 实测 `Ran 17 tests in 16.136 s — OK`。测试过程中抓出并修复 demo PGM 朝向、阈值偏差、动态膨胀缓冲区与转角容差的多个边界问题。
 - **headless vs GUI**：测试传`--headless`，无 viewer，计算速度快（72.25s仿真墙钟3.775s≈19.1×实时），只测物理/控制确定性；GUI使用passive viewer，`MujocoViewer`原导入`mediapy`只为录制视频，改成可选；`sync()`在每step绘制后刷新；实时节流放在`LimoEnv.step`之后，不改变物理积分和控制dt。
 - **数据图重绘**：报告中的“SLAM地图+膨胀+A*”图由Python读实际`my_map.pgm/yaml`、真实waypoints，重算A*与膨胀后Matplotlib渲染（底图与grid必须同为bottom-up；初版图错翻已修正）；耗时/误差柱状图直接读`reports/patrol_run.json`字段，不手抄。报告截图来自真实虚拟机运行。
 - **Git交付**：fork上游，仅在自己分支推代码/文档/图片/报告；GitHub API/HTTPS PAT；本地token仅`credential.helper cache`；未push主分支/未改上游。
-- **新增交互功能的验证状态**：原11项自动测试继续覆盖模型、地图转换和固定5点整圈巡检；标签、MuJoCo带标签scene、网页+MuJoCo双显、队列循环派发已在虚拟机界面中运行并确认进入执行。`run_patrol_web.py`提供`--headless --sequence ... [--sequence-loop --max-cycles N]`便于后续补回归断言；完整直驱/长时循环的量化指标以实际报告为准，目前11项`unittest`尚未把所有新交互场景自动纳入，文档不把人工VM观察冒称为自动测试通过数。
+- **交互与实时扩展验证状态**：原11项自动测试继续覆盖模型、地图转换和固定5点整圈巡检；标签、MuJoCo带标签scene、网页+MuJoCo双显、队列循环派发已在虚拟机界面运行确认；第三阶段 LiDAR/`/scan` 数据合同与 standing/crossing 动态避障已有额外6项自动测试并全过（共17项）。标签/队列/循环等全套GUI交互仍未全部写成 `unittest` 断言，相关命令行回归以实际 `--report` JSON为准；真实ROS2 `/scan`话题需在Ubuntu VM再用 `ros2 topic hz/echo` 确认。文档不把人工VM观察或协议测试冒称为实际ROS话题已测通。
 
 ## 9 标签、MuJoCo 元数据与网页多节点循环控制（功能扩展）
 
@@ -314,7 +318,7 @@
 ### 9.7 真实动力学滚动安全层 `RolloutSafetyGuard`
 
 - **解决什么**：地图安全膨胀/A*只以质点加固定半径判断；MPC/速度控制都有执行滞后和轮胎滑移。即使下一时刻参考在安全格，执行一个控制周期后实际质心可能已越界/碰柱。需要一层独立于规划、直接看物理预测的安全过滤器。
-- **怎么预测**：每个控制周期复制当前真实`MjData`（位姿、速度、接触、时间、控制状态）到 `mujoco.MjData` scratch，`mj_copyData` 保留当前动力学；用同一个`LimoRobot`在该scratch上把候选`(v,w)`保持若干个控制步（每个控制步10个5ms物理子步），每一步后检查 `robot.is_collid()`（ob_*接触）以及该位姿是否仍位于基础0.245m膨胀栅格 free 区。直接前进默认看6个控制步=0.3s；原地转向检查用4步=0.2s（MPC路径用8步=0.4s）。这样包括实际四轮滑移/摩擦非线性，不只是纯运动学直线外推。
+- **怎么预测**：每个控制周期复制当前真实`MjData`（位姿、速度、接触、时间、控制状态，含mocap位置）到 `mujoco.MjData` scratch，`mj_copyData` 保留当前动力学；用同一个`LimoRobot`在该scratch上把候选`(v,w)`保持若干个控制步（每个控制步10个5ms物理子步），每一步后检查 `robot.is_collid()`（`ob_*`/`dyn_*`接触）以及该位姿是否仍位于基础0.245m静态膨胀栅格 free 区。直接前进默认看6个控制步=0.3s；原地转向检查用4步=0.2s（MPC路径用8步=0.4s）。这样包括实际四轮滑移/摩擦非线性，不只是纯运动学直线外推。
 - **过滤器规则**：候选安全则发送；若候选轨迹会穿过安全区，先保持转向把速度按 `0.65→0.40→0.20` 比例衰减并重验滚动；仍不安全则尝试零前进、仅按目标/参考方向原地转向（0.2s滚动验证）；还不行尝试零速保持；保证最终候选不前进或为安全动作，最坏情况停车而不是继续撞。
 - **作用与边界**：实验截图曾显示未完善的直驱版本上安全层把一次本来会碰撞的动作拦成0碰撞，但仅靠“拦停+重规划连续弯参考”会反复卡住（replan达到上限失败），因此最终默认叠加了9.6的直线段停走式控制，让安全层只在异常时兜底；正常整圈固定巡检的原有路径与测试不依赖它。
 - **日志**：每条交互结果 `safety_guard_events` 统计被安全层接管次数；`--no-rollout-guard`仅为调试保留，不建议关闭。关闭或默认连续MPC遇到与真实接触不符的安全风险需自行承担。
@@ -339,7 +343,104 @@
 - **GUI同时显示**：不加`--headless`时主线程同时创建 `MujocoViewer` 和网页；没有MuJoCo窗口只发生在自动化明确传 `--headless`，不是交互控制只能网页。浏览器刷新若仍显示旧界面，按F5或重开服务加载新版。
 - **界面操作**：标签按钮/输入回车只加入队列，不立即启动；队列项可重复、可移除；点“开始任务”才发mission；勾选循环才循环；点“立即停止”零速并保留队列；点“结束会话”关闭两侧。任务进度、最近结果、历史承诺仅列选定目标。
 
-## 10 选型与放弃项边界
+## 10 实时2D LiDAR与 `/scan` 发布（第三阶段扩展）
+
+### 10.1 为什么要在 MuJoCo 里补雷达
+
+- **原状**：Gazebo建图阶段的官方模型带激光插件，运行时发布 `/scan`；建图完成只保存了 `pgm+yaml` 快照。MuJoCo巡检模型原来只有四个轮速传感器，`run_patrol.py`/`run_patrol_web.py` 只读静态地图，所以能避开地图里的`ob_*`墙柱，却看不到巡检过程中新出现的人或临时障碍。
+- **为何不直接把 Gazebo 的 `/scan` 拿来给 MuJoCo 用**：Gazebo进程在建图结束后关闭，即便保持运行，其机器人位姿、世界、时间戳与MuJoCo里的小车也不是同一套；拿另一仿真的激光做MuJoCo避障会出现感知和动力学不同步。因此新增传感器必须和MuJoCo小车处于同一模型、同一帧、同一物理世界。
+- **为何用射线求交而不是在MJCF塞120个 `<rangefinder>`**：MuJoCo的 `rangefinder` 单点测距，要做360°需大量site/sensor并改变模型传感器列表；`mj_multiRay` 一次调用即可对同一原点发120条任意方向射线，直接返回每条命中的几何ID和距离，也便于只把`dyn_*`识别为动态障碍。这是“实时2D LiDAR”在当前仿真里最直接的实现方式，不增加碰撞体、质量或执行器。
+
+### 10.2 传感器模型与射线算法（`env/mujoco_lidar.py`）
+
+- **安装位置**：`env/assets/limo/limo.xml` 和 `scene_template.xml` 的 `base_link` 内新增 `<site name="lidar_link" pos="0 0 0.070" .../>`。相对底盘中心向z上方0.070 m（底盘初始z=0.145998 m，所以世界高度约0.216 m，正好高于底盘碰撞盒、低于墙高），x轴朝车头、y轴朝左，site无质量/接触，不改变车辆动力学。
+- **参数**：`Lidar2D(model,data, site_name="lidar_link", robot_body_name="base_link", frame_id="base_link", num_rays=120, max_range=4.0, min_range=0.05, scan_hz=10.0)`。
+- **扫描角度**：第k条射线 `θ_k = angle_min + k·Δ`，`k=0…119`，`angle_min=-π`，`Δ=2π/120=0.0523599 rad=3°`，`angle_max=angle_min+Δ·119=π-Δ=3.089233 rad`；0°对应机器人局部x正前方，正角逆时针向左。
+- **射线方向**：从当前 `data.site_xpos[site_id]`取世界原点，从 `data.site_xmat[site_id]`取旋转矩阵R；局部平面方向 `[cosθ,sinθ,0]` 旋转到世界得 `d_world=cosθ·R[:,0]+sinθ·R[:,1]`，将z置0并归一（防止数值漂移/倾斜）；这样扫描随小车位置、航向实时旋转。
+- **求交**：调用 `mujoco.mj_multiRay(model, data, origin, directions.reshape(-1), None, True, robot_body_id, geom_ids, dist, None, N, max_range)`；`flg_static=True`包含静态几何，`bodyexclude=robot_body_id`排除机器人全部geom（含轮、底盘），不依赖只检查某一geom。一次调用获得120个射线距离和命中geom ID。
+- **有效性与单位**：`geom_ids>=0 & finite & dist>=0 & dist<=max_range`视为命中；无命中或超出量程为`inf`；返回 `ranges`（米，120项）、`hit_points`（命中点世界xy）、`hit_geom_ids`、`hit_ranges`（后三个仅内部数据，不发给ROS）。距离为几何表面欧氏距离；`range_min=0.05`、`range_max=4.0`。static OB盒和动态`dyn_person_hull`都会命中，地面（水平面在z=0，射线z≈0.216）通常不命中。
+- **为什么`frame_id=base_link`**：`lidar_link`与`base_link`姿态相同，只在z方向差0.070 m，2D平面扫描xy与角度等价；用`base_link`作为LaserScan的frame_id 2D数据即可无额外静态TF显示/使用。若后续做三维点云或相机需要单独发布 `lidar_link→base_link` TF，本2D情形不引入额外变换。
+- **验证**：空场 `limo.xml` 下120线全`inf`；正式地图重置在W1、朝向第一段路径，有限距离>90条且量程均≤4m；W1→W2前向射线（索引60，角度0）命中北侧墙面约>1.5 m；左向射线命中柱/墙约0.4–1.2 m。未修改场景几何、质量、四个速度执行器与四轮模型测试。
+
+### 10.3 `LimoEnv` 中的扫描调度与接口
+
+- **什么时候扫描**：`LimoEnv.__init__(..., lidar=None, scan_publisher=None, scan_period=0.1)`；`--publish-scan`/`--live-lidar`/`--dynamic-person` 使`lidar=True`并构造`Lidar2D`；不启用时完全不创建雷达、无额外开销，旧测试/默认巡检不受影响。
+- `env.scan()`：读取当前 `data` 产生一帧dict；记录 `last_scan`、`scan_count`；返回字段 `frame_id/sim_time/angle_min/angle_max/angle_increment/time_increment(0)/scan_time(0.1)/range_min/range_max/ranges`，以及内部用 `hit_points/hit_geom_ids/hit_ranges`。它是同步的即取即用，实时避障直接消费它，不依赖UDP/ROS是否在线。
+- **调度**：`LimoEnv.reset()` 先 `mj_forward`、调用 `_on_reset()` 放置动态物，再以 `sim_time=0` 扫描，并在有publisher时立即发首帧。每次 `step` 在 `frame_skip` 个物理子步前调 `_before_physics_substep(t)`，推进 `sim_time+=dt` 后调 `_after_control_step()`（动态物移到新时间、`mj_kinematics`），然后 `_maybe_publish_scan()`：当 `sim_time ≥ next_publish_time` 只扫一次并发送，下次阈值+`scan_period=0.1 s`。所以物理20Hz/控制20Hz下是10Hz（按仿真时间）激光；不另开线程，不在回调中阻塞物理。
+- **与播放倍率关系**：`--realtime-factor`在`LimoEnv.step`末尾按墙钟节流。r=1时约10Hz墙钟；r=0.5半速时仿真时间仍10Hz但墙钟约5Hz。ROS消息header.stamp由桥用墙钟时间`node.get_clock().now()`；`scan_time=0.1`是标称仿真扫描周期。要实时发布频率约10Hz须用 `--realtime-factor 1.0`。
+
+### 10.4 `/scan` 发布桥：为什么跨进程、怎么传、怎么发
+
+- **核心矛盾**：项目运行环境`.venv`是Python3.12.14（MuJoCo/CasADi），ROS2 Humble的`rclpy`/`sensor_msgs`为系统Python3.10编译；在`.venv`里装`rclpy`不现实，也不应污染ROS系统Python。因此MuJoCo进程不直接import ROS，只产生扫描并发送纯Python UDP；另一个系统Python3.10进程负责`rclpy`节点。
+- **发送端 `env/ros_scan_publisher.py`**：
+  - `ScanUdpSender`：标准库`socket.AF_INET, SOCK_DGRAM`，向`127.0.0.1:8767`（可`--scan-udp-port`改）发送JSON，`sent_count`计数；只在本机回环。
+  - `Ros2ScanPublisher`：包装sender；`--publish-scan`时用`publisher_from_args()`创建，默认`auto_start_bridge=True`时用`/bin/bash -c`清理继承的`VIRTUAL_ENV/PYTHONHOME/PYTHONPATH/CONDA_PREFIX`，`source /opt/ros/humble/setup.bash`，`exec /usr/bin/python3 scripts/ros2_scan_bridge.py --udp-port 8767 --topic /scan`启动桥；关闭时关闭socket并terminate/kill桥子进程。若桥启动0.6s内已退出则报`RuntimeError`并提示手动启动。`--no-scan-bridge`只用sender（自行运行桥）。
+  - JSON协议在 `utils/laserscan.py`：`scan_to_json_payload(scan)` 将120项ranges中的`inf`→`null`（严格JSON，`json.dumps(..., allow_nan=False)`可解析）；保留`frame_id, angle_min/max/increment, time_increment, scan_time, range_min/max, ranges, sim_time`；不发送内部`hit_points`。桥 `scan_json_to_ranges(payload)`把`null`→`math.inf`。
+- **桥端 `scripts/ros2_scan_bridge.py`**：
+  - 只在系统Python3.10里`import rclpy`与`sensor_msgs.msg.LaserScan`；创建ROS2节点`limo_mujoco_scan_bridge`，`create_publisher(LaserScan, args.topic, 10)`，默认topic `/scan`。
+  - 绑定UDP `127.0.0.1:8767`非阻塞并创建5ms定时器轮询收包；每收到一帧构造`LaserScan`：`header.stamp = node.get_clock().now().to_msg()`（墙钟时间）、`header.frame_id = payload["frame_id"]`（默认`base_link`，可`--frame-id`覆盖）、`angle_min/max/increment/time_increment/scan_time/range_min/max`从payload、`ranges=scan_json_to_ranges(payload)`、`intensities=[]`，立即`publish(msg)`。每100帧打印节点日志。坏JSON/坏字段只warning丢弃，不影响MuJoCo主进程。
+  - 为什么用UDP而不是共享内存/文件：每帧只有约120个浮点（2KB级）、10Hz localhost，标准库socket足够简单；控制/避障用的是同进程`env.scan()`，UDP丢帧不会影响实时安全控制，只影响外部订阅者。跨进程不引入新pip依赖，不把ROS消息类型带进MuJoCo核心。
+- **入口**：`run_patrol.py`和`run_patrol_web.py`都从共用`build_arg_parser()`继承`--publish-scan --scan-topic --scan-udp-port --no-scan-bridge`；`run_patrol.py`的`LimoEnv`在`run()`内传`lidar=args.publish_scan`与发送器，`run_patrol_web.py`在`main()`按`lidar_requested=live_enabled or publisher is not None`构造环境。`env.close()`负责停桥；不启用扫描时行为与原版本相同。
+
+### 10.5 `/scan` 已验证内容与待VM确认边界
+
+- **自动测试合同**：`test_lidar_live.py::test_04`验证120项范围、严格JSON（inf→null）、UDP本机socket收发、用伪`sensor_msgs.msg.LaserScan`类构建消息后的字段（frame_id/stamp/angle_increment/ranges/range_max）；`test_01–03`验证实机（仿真）LiDAR数据、静态/动态命中与动态层。
+- **UDP实测**：`run_patrol_web.py --headless --sequence W2 --publish-scan --no-scan-bridge`在一段5.95 s仿真内本机抓到60帧，每帧120项，字段完整；固定 `run_patrol.py` 整圈72.25 s仿真抓到723帧，每帧120项，仿真时间间隔0.1 s。它们验证的是MuJoCo→UDP数据端；**ROS2实际`ros2 topic list/hz/echo`需在有ROS2 Humble的Ubuntu VM执行**（宿主机Windows未安装ROS2）。桥脚本已通过Python编译和伪LaserScan字段测试，但未在此处执行真实`rclpy`；VM可先自动`--publish-scan`，失败则用两个终端手动桥+`--no-scan-bridge`验证。
+- **边界**：`--publish-scan`只装雷达/发`/scan`，不自动启动态避障；`run_patrol.py`当前只支持LiDAR/发布，仍走原固定静态路线；实时动态层在`run_patrol_web.py`的`--live-lidar`/`--dynamic-person`扩展中启用。激光最大量程4m、360°水平扫描，不含高度/三维信息，不依赖相机。
+
+## 11 实时动态障碍感知与动态避障（第三阶段扩展）
+
+### 11.1 动态障碍如何进入同一 MuJoCo 世界（`env/dynamic_world.py`）
+
+- **对象**：`PersonScenario(mode="standing"|"crossing", start, end, radius=0.20, height=0.90, speed=0.20)`；`standing`默认start=end=`(2.45,0.80)`（W1→W2直线路径上），`crossing`默认从`(3.45,1.20)`沿y=1.20竖直到`(1.95,1.20)`以0.20 m/s横穿（CLI默认值）。位置随时间线性插值/夹紧终点，start时间0；半径/高度可命令行覆盖。code内还保留`appear`模式定义，但公开CLI只暴露已验证的`off/standing/crossing`，不在正常使用中宣称“支持任意突然生成”。
+- **怎么注入**：`inject_dynamic_person(scene_xml, out_xml, radius,height, body_name="dyn_person")`读取生成的静态场景XML，在`</worldbody>`前插入：
+  `<body name="dyn_person" mocap="true"><geom name="dyn_person_hull" type="cylinder" size="0.20 0.45" pos="0 0 0.45" rgba="0.95 0.35 0.15 1.0" .../></body>`；输出到`maps/generated/<map stem>_dynamic.xml`（新文件），不覆盖正式`my_map`/静态场景；橙色圆柱在MuJoCo窗口中可见。
+- **为什么用mocap圆柱而不是自由关节、也不是用另一套假数据绘图**：mocap物体运动由 `data.mocap_pos` 直接控制，轨迹确定可复现，不需要给行人配执行器/关节控制；它仍是有碰撞几何的body，会参与MuJoCo `mj_step` 的接触与`mj_multiRay`射线求交，这样“雷达看到的人”和“车会撞的人”是同一个几何。圆柱形状是课程级动态障碍测试夹具，不是做人；本文不宣称人体轮廓/行为识别。
+- **动态同步 `DynamicLimoEnv(LimoEnv)`**：继承环境，reset调用`_apply_person(0)+mj_forward`；`_before_physics_substep(t)`在每个物理子步前把 `mocap_pos = person.position_at(t)`，`_after_control_step()`在控制步结束后把位置更新到新`sim_time`并`mj_kinematics`。这样10×5ms物理子步中的每个子步，人、车、接触/射线在同一时间；扫描读取的`data.geom_xpos`反映当前位置，不是上一帧旧位置。
+- **碰撞语义**：`LimoRobot.is_collid()`由“仅`ob_*`”扩展为`ob_*`或`dyn_*`；因此机器人碰到`dyn_person_hull`计入`collision_steps`并判失败，不能把“撞到人但没撞墙”漏掉。原静态场景无`dyn_*`，原测试/行为不变。
+
+### 11.2 从一帧LiDAR到动态安全栅格（`env/live_avoidance.py`）
+
+- **输入过滤**：`LiveObstacleMap.update(scan)`遍历`hit_points/hit_geom_ids/hit_ranges`，用`mujoco.mj_id2name(..., mjOBJ_GEOM, gid)`只保留名称以`dyn_`开头的命中点；静态`ob_*`本就在SLAM静态栅格，地面/机器人不在动态层重复计。命中点世界坐标xy栅格化为`hit_mask`；`last_dynamic_hit_count`记录命中点数，最近表面距`last_clearance_m`取`hit_ranges`中最小值。
+- **三种动态半径（由静态栅格的尺寸关系自适应）**：记静态基础栅格（robot_radius0.18+margin0.04+半格0.025=0.245 m），带弯道余量的静态`path_grid`为0.305 m；`LiveObstacleMap`默认
+  - `inflation_radius = max(0.245, 0.305) + 0.035 = 0.34 m`（基础规划动态层）；
+  - `path_inflation_radius = 0.34 + (0.305-0.245) = 0.40 m`（带弯道余量的A*规划动态层）；
+  - `safety_radius = max(0.245, 0.34-0.035) = 0.305 m`（运行时安全校验/停车判断层）。
+  每次对`hit_mask`做 `distance_transform_edt(~hit_mask) * resolution`，距离≤对应半径的cell标为动态阻挡；分别叠加到静态基础栅格/静态path栅格/静态安全栅格，生成`grid`/`path_grid`/`safety_grid`的副本。静态地图数据不改，离开障碍后下一帧重新计算相应动态mask即清除。
+- **为什么三层？** 机器人外接圆约0.172 m，动态命中只是离散表面点，栅格化为cell中心至多带半格（~0.035 m）误差，停走式又有厘米级转角跟踪误差。如果规划层只按0.245 m，实际跟踪一偏就进安全区甚至碰；只按0.34 m做执行校验又可能把正常跟踪误差误报成阻挡。因此用0.305 m作为“真实安全底线+光栅/跟踪容忍”，0.34 m作为基础规划余量，0.40 m为A*/视线弯道留空间；规划严于执行，执行层仍比实际车半径多约0.133 m，形成分层容错。可用`--lidar-dynamic-inflate`显式覆盖基础规划半径（随后 safety/ path 由算法按同样extra清晰关系重算）。
+- **校验函数**：`is_free_world(x,y)`使用`safety_grid`；`segment_is_clear(start,end)`在`state→target`线段上以 **0.005 m** 间隔采样（和`run_patrol._segment_is_free`相同密度），所有采样点都必须安全，否则认为路径被动态障碍截断；`path_is_clear`对多段折线逐段调。**为什么必须同采样密度**：调参中曾因为shortcut以0.005 m接受、运行时以0.01 m检查/不同t采样对齐导致一条短线被判阻断，反复重规划而仿真时间不前进；统一0.005 m并做端点吸附后解决。
+- **状态字段**：`live_updates`扫描次数、`dynamic_stops`动态停车/等待触发控制步数、`dynamic_replans`动态重算次数、`dynamic_wait_s`等待累计秒、`min_dynamic_range_m`整个到达过程中最小动态表面距离、`live_lidar_enabled`是否启用；写入每段result与报告。
+
+### 11.3 规划与控制的实时接入（`scripts/run_patrol_web.py`）
+
+- **开关与参数**：`--dynamic-person standing|crossing` 自动把`live_enabled=True`且给`LimoEnv/DynamicLimoEnv`启用LiDAR；`--live-lidar`也可单独开实时层（无行人时动态命中数为0，等同静态巡检，但报告`live_lidar_enabled=True`）。`--person-start X Y`/`--person-end X Y`/`--person-radius`/`--person-height`/`--person-speed`/`--lidar-dynamic-inflate`/`--live-wait-timeout 30`。未传这些参数时`live_enabled=False`，函数走原分支（不改变已验证的11项和固定路径行为）。
+- **初始地图与层**：`main()`中完成`PatrolRunner`、场景注入/`DynamicLimoEnv`创建/reset后，创建`runner.live_obstacles=LiveObstacleMap(runner.gridmap, runner.path_grid, env.model,...)`并用`env.scan()`更新；`summary["live_lidar"]`写入是否启用、射线数、量程、频率、`publish_scan`、topic；`summary["dynamic_person"]`记录测试夹具参数。
+- **扫描频率与周期**：`_run_to_waypoint_stopgo`每进入/维持一个控制循环都 `refresh_live()`：`scan=env.scan(); live.update(scan); live_updates+=1`，更新`min_dynamic_range`；即使原地等待或转对方向也持续扫。`env._maybe_publish_scan()`独立按10Hz发UDP；两种扫描调用只是同一`data`的纯查询（不推进物理），不影响轨迹。ROS `/scan`发送频率与运动控制频率解耦。
+- **动态规划（`plan_corners`）**：
+  1. 起点/目标仍在`live.path_grid`（0.40 m）为空闲时，用`live.path_grid`做A*；否则若在`live.grid`（0.34 m）可用则用基础规划层；若当前位姿已在规划缓冲区但仍在`safety_grid`（0.305 m）内，则允许用`safety_grid`做恢复性A*，避免明明还能动却永远等待。
+  2. **端点吸附**：A*的起终点先吸附到所用安全栅格中对应空闲cell中心再搜索；`_shortcut_path`得到中心折线后，在最前补真实起点、末尾补真实终点。原因：原A* `raw[0]`直接用实际浮点起点，沿网格斜角的格中心连线可能穿过相邻阻挡格角点；细采样会检查出“A*给定下一步路径其实擦墙”，再加上停走式0.03 m判到折点会把小折点跳过，产生反复动态重规划循环。吸附后先走到cell中心（等价小段对准），并在附加0.06 m余量的规划栅格上走，避免切角。
+  3. **A*端点被占时不要调用上游A***：若目标或当前cell暂时被动态mask挡住，直接抛“无路”让外层零速等待，而不是调用 `Astar` 用被占goal做完整搜索；上游A*对不可达目标可能长时间/爆炸式扫描并卡住控制线程（实测遇过）。若动态命中存在且A*找无路，外层继续零速扫描等待，不让步进时间停死。
+  4. **动态不可达/等待**：`--live-wait-timeout=30 s`内每控制步发`(0,0)`，`live_stops`/`live_wait`累计并继续`refresh_live()`；若人离开/路径恢复，重新A*继续；超时则安全失败（例如`dynamic obstacle blocks all A* routes beyond live_wait_timeout`或too close），绝不强行前进。
+  5. **segment被截断**：在stopgo每步前进/原地转向前检查 `live.segment_is_clear(state[:2], target_pt)`；若动态障碍进入当前直线段，`dynamic_block=True`、`dynamic_replans+=1`、不执行旧方向（不推进旧路径），外层从当前实际位姿重新A*（不受静态`max_replans=4`限制，但受100 s总段时间与等待超时约束）；`dynamic_stops`记录触发。
+  6. **微小折点/对准容差**：启用实时层时内部几何折点到达tol由0.030 m收紧到0.004 m，必须真正到cell中心再转下一段，不走3 cm就切内角；大角度原地转向期间不再把“位置没变”算作卡死无进展（`_stuck_timeout`仅管平移），否则绕障转向刚开始就被重规划打断。
+  7. **终点朝向**：`stopgo`到达最终0.18 m范围后，若航向与目标朝向差>max(pivot_tol,3°)，先原地低速转向对准，再进入原来的0.6s零速驻留；最终仍按≤0.195m、≤20°验收。这是为动态绕行后从非常规方向抵达目标补齐朝向，不改变固定路径正常终验。
+- **已有 `RolloutSafetyGuard` 仍叠加**：它每周期拷贝真实`MjData`（含mocap位置）到scratch做真实MuJoCo滚动（前进0.3 s/转向0.2 s），检查接触通过更新后的`robot.is_collid()`包含`dyn_*`，并检查静态0.245m基础格。动态减速规则仍是：不安全候选先降速65%/40%/20%重验；仍不行零前进试转向/零速。它负责物理接触/滑移兜底，动态A*层负责“从全局路径上绕开/等待”，两者互补，不是一套替代另一套。
+- **为什么动态扩展只在 `run_patrol_web.py`**：网页任意目标/队列需要应对动态偏离的路径和多次从实际位姿重算，`stopgo`框架已逐折点停止便于插入实时检查；`run_patrol.py`是固定的已验证整圈MPC，不随意把其状态机改成动态而破坏原验收。两者都支持LiDAR和`/scan`发送；动态避障入口是`run_patrol_web.py --dynamic-person ...`或`--live-lidar`。
+
+### 11.4 动态避障实测与边界
+
+- **新增自动测试（`test_lidar_live.py` 6项）**：`test_01` 空场limo.xml 120线全无回波、字段；`test_02` 真实地图LiDAR看到≥90条静态回波、前向>1.5 m、左向0.4–1.2 m；`test_03` 动态圆柱命中`dyn_person_hull`（最近表面距离≈0.466 m）、LiveObstacleMap新增动态阻挡、W1→W2直线被截断、移走行人后动态mask清零且直线恢复；`test_04` JSON/UDP/伪LaserScan；两个集成用例分别运行`--headless --dynamic-person standing`/`crossing`，断言成功、0碰撞、到达W2、`live_updates>100`、`dynamic_stops>0`、`dynamic_replans>0`、`min_dynamic_range_m>0.20`、终到<0.20m、航向≤20°。
+- **最终实测结果（本地Windows Python3.12.14 + MuJoCo4.2.0，`--headless`）**：
+
+| 动态场景 | 到达 | 碰撞步 | 动态重规划 | 动态触发停车步数 | 动态等待 | 最近动态表面距离 | 终到位置/航向误差 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `standing`（(2.45,0.80)静止行人） | W2 | 0 | 1 | 1 | 0 s | 0.3985 m | 0.0018 m / 2.78° |
+| `crossing`（y=1.20、x=3.45→1.95、0.20m/s） | W2 | 0 | 2 | 28 | 1.3 s | 0.3025 m | 0.0009 m / 2.96° |
+
+  全测试套件：`test_limo_map.py` 11项 + `test_lidar_live.py` 6项 = **17项，16.136 s OK**；局部单跑新测试6项约9.76 s。表中“动态重规划”是事件数，“动态触发停车步数”是20Hz控制步（28步=约1.4 s，和`dynamic_wait_s=1.3`为不同计时口径，均取报告字段）。
+- **边界**：动态避障只在这套MuJoCo仿真、这些已验证的圆柱行人路径/速度参数上测试；不包含相机/视觉人体识别，不依赖真实行人行为预测，不保证真实人群或面对面冲来的移动目标一定可避开；若人堵住唯一通道会停车等待，超过30s按安全失败退出（不是无限循环）。默认未加`--live-lidar`/`--dynamic-person`仍为静态SLAM地图避障。不能把这些数据写成实车/真实人体验证；实车仍需传感器融合、真实标定、独立急停与认证级安全设计。
+
+## 12 选型与放弃项边界
 
 - **为何不用官方 MuJoCo limo_pro 原模型**：不是同车参数（LIMO Pro，3 kg/track0.13/r0.05），原方案明确禁止；但参考了它“四轮四电机差速”的拓扑。
 - **为何不用端到端RL/视觉学习**：原项目已有PPO演示，但本任务要求地图可验证、A*全局路径、MPC可解释跟踪；学习策略不满足路径连通、逐点到达<0.2m验收，训练维护成本高。
@@ -351,3 +452,6 @@
 - **为何不用全局采样规划器（RRT/PRM）替换A***：当前地图栅格规整、障碍静态且小，A*足够且易；RRT随机采样路径抖、可复现性差、还需要额外平滑；PRM构图预处理对频繁变化的目标/现场复用收益低。若换更大/高维实车环境可再评估Hybrid A*或采样规划，本阶段不引入。
 - **为何不把所有转弯都改成停走式**：固定整圈MPC已验证快速平滑、误差合格，全部停走会变慢；只在网页任意目标直驱默认采用stopgo补偿急弯风险。需要速度演示时可显式`--web-driver mpc`但应关注安全层介入及是否卡死。
 - **真实车辆迁移仍受限制**：停走式控制与滚动安全层目前只在MuJoCo工况验证；实车轮胎/电机延迟、激光定位误差、脚轮阻力不同，仍需按TODO确认mode0、低速标定并做独立硬件急停。网页/标签/YAML/site/sidecar部分与平台无关，可直接复用。
+- **为何不直接用Gazebo的 `/scan` 做MuJoCo动态避障**：Gazebo进程和MuJoCo小车位姿/时间/世界不共享；扫描必须来自同一MuJoCo物理状态才能同时用于判断碰撞和规划。因此用MuJoCo内 `mj_multiRay` 实时射线，Gazebo雷达只在建图阶段使用。
+- **为何不把 `rclpy` 装进项目 `.venv`**：项目Core是Python3.12，ROS2 Humble的rclpy是系统Python3.10编译；混装会导致ABI/依赖污染且破坏独立复现。用独立桥进程+UDP，MuJoCo主流程保持无ROS依赖；真实避障直接读同进程激光，不依赖UDP/ROS是否订阅。
+- **为何动态障碍用三层半径/停走式/等待而不硬绕**：激光表面点经过栅格量化与跟踪容差，单一0.245 m边界容易被正常跟踪误差触发或误切内角；0.305安全层（比实际0.172 m半径多约0.133 m）、0.34规划层、0.40弯道层分别承担执行兜底、规划余量、转弯空间。对被堵死/目标暂不可达，纯局部绕行可能无解或抖动，先零速等待再恢复A*更安全；验证用合成mocap圆柱，不含真实行人检测与预测，不能外推到真实人群安全。
